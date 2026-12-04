@@ -1,12 +1,16 @@
 //! A single background thread that performs every disk write, in order. One writer means two
 //! saves of the same note can never race; a barrier lets quitting wait for the queue.
 
-use std::{sync::mpsc, thread, time::Duration};
+use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
 
-use crate::store::{NoteId, SaveJob};
+use crate::store::{NoteId, SaveJob, write_atomic};
 
 enum Msg {
     Save(SaveJob),
+    /// Any other file (settings.json); failures are only logged.
+    Write(PathBuf, String),
+    /// Remove a file (a trash copy being restored); a missing file is fine.
+    Remove(PathBuf),
     Barrier(mpsc::Sender<()>),
 }
 
@@ -43,6 +47,17 @@ impl Writer {
                                 result,
                             });
                         }
+                        Msg::Write(path, contents) => {
+                            if let Err(e) = write_atomic(&path, contents.as_bytes()) {
+                                tracing::warn!("writing {}: {e}", path.display());
+                            }
+                        }
+                        Msg::Remove(path) => match std::fs::remove_file(&path) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                tracing::warn!("removing {}: {e}", path.display());
+                            }
+                            _ => {}
+                        },
                         Msg::Barrier(ack) => {
                             let _ = ack.send(());
                         }
@@ -55,6 +70,14 @@ impl Writer {
 
     pub fn save(&self, job: SaveJob) {
         let _ = self.tx.send(Msg::Save(job));
+    }
+
+    pub fn write(&self, path: PathBuf, contents: String) {
+        let _ = self.tx.send(Msg::Write(path, contents));
+    }
+
+    pub fn remove(&self, path: PathBuf) {
+        let _ = self.tx.send(Msg::Remove(path));
     }
 
     /// Block until every queued write has finished, or `timeout` passes. Returns whether

@@ -1,16 +1,20 @@
 //! The sidebar: the New Note button and the notes, grouped by the day they were created.
 
-use gpui::{Context, ElementId, FontWeight, IntoElement, SharedString, div, prelude::*, px};
+use gpui::{
+    Context, ElementId, FontWeight, IntoElement, MouseButton, MouseDownEvent, SharedString, div,
+    prelude::*, px,
+};
 use jiff::Zoned;
 
 use crate::{
     app::{Notepad, tabular},
+    menu_bar::ContextKind,
     store::{DayGroup, stamp_label},
     theme::{self, c, colors, values},
 };
 
 impl Notepad {
-    pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let now = Zoned::now();
         let mut list = Vec::new();
         let mut last_group = None;
@@ -32,6 +36,10 @@ impl Notepad {
             }
             let id = note.meta.id.clone();
             let active = id == self.current;
+            if active && self.reveal_current {
+                self.reveal_current = false;
+                self.sidebar_scroll.scroll_to_item(list.len());
+            }
             let title = note.title();
             let untitled = title.is_empty();
             let title: SharedString = if untitled { "Untitled".into() } else { title.to_owned().into() };
@@ -45,9 +53,17 @@ impl Notepad {
                     .rounded(px(values::RADIUS_CONTROL))
                     .when(active, |e| e.bg(c(colors::INDIGO_SIDEBAR_ACTIVE)))
                     .when(!active, |e| e.hover(|e| e.bg(c(colors::BG_ELEVATED))))
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.select(id.clone(), window, cx);
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |app, _, window, cx| app.select(id.clone(), window, cx)
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, event: &MouseDownEvent, window, cx| {
+                            app.select(id.clone(), window, cx);
+                            app.open_context_menu(ContextKind::Note, event.position, window, cx);
+                        }),
+                    )
                     .when(active, |e| {
                         e.child(
                             div()
@@ -79,7 +95,7 @@ impl Notepad {
         }
 
         div()
-            .w(px(210.))
+            .w(px(self.settings.sidebar_width))
             .flex_shrink_0()
             .h_full()
             .flex()

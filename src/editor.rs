@@ -11,15 +11,15 @@ use std::{ops::Range, rc::Rc, time::Duration};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, KeyBinding,
+    GlobalElementId, Hitbox, Hsla, HitboxBehavior, InspectorElementId, IntoElement, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, Render, ScrollWheelEvent, SharedString, Style, Task, TextAlign, TextRun,
+    Point, Render, ScrollWheelEvent, SharedString, Size, Style, Task, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*,
     px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::theme::{self, c, colors};
+use crate::theme::{self, c, colors, values};
 
 actions!(
     editor,
@@ -29,7 +29,9 @@ actions!(
         DeleteWordLeft,
         DeleteWordRight,
         Newline,
+        ShiftNewline,
         Tab,
+        BackTab,
         Left,
         Right,
         Up,
@@ -74,8 +76,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-backspace", DeleteWordLeft, ctx),
         KeyBinding::new("ctrl-delete", DeleteWordRight, ctx),
         KeyBinding::new("enter", Newline, ctx),
-        KeyBinding::new("shift-enter", Newline, ctx),
+        KeyBinding::new("shift-enter", ShiftNewline, ctx),
         KeyBinding::new("tab", Tab, ctx),
+        KeyBinding::new("shift-tab", BackTab, ctx),
         KeyBinding::new("left", Left, ctx),
         KeyBinding::new("right", Right, ctx),
         KeyBinding::new("up", Up, ctx),
@@ -119,6 +122,12 @@ pub enum EditorEvent {
     Changed,
     /// The caret or selection moved (the status bar's Ln/Col).
     CursorMoved,
+    /// Enter (or Shift+Enter, `reverse`) in a single-line field.
+    Submit { reverse: bool },
+    /// Tab (or Shift+Tab) in a single-line field: move to the next or previous field.
+    TabOut { reverse: bool },
+    /// Ctrl+scroll wheel: zoom in (+1) or out (-1).
+    Zoom(i32),
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -138,6 +147,7 @@ pub struct DocState {
     reversed: bool,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    scroll_x: Pixels,
     scroll_y: Pixels,
 }
 
@@ -152,7 +162,6 @@ impl DocState {
 }
 
 const UNDO_LIMIT: usize = 500;
-const PADDING: Point<Pixels> = Point { x: px(18.), y: px(14.) };
 const CARET_WIDTH: Pixels = px(1.5);
 const BLINK: Duration = Duration::from_millis(530);
 
@@ -174,6 +183,15 @@ pub struct Editor {
     blink_epoch: usize,
     _blink: Option<Task<()>>,
     placeholder: SharedString,
+    /// A one-line input (find field, Go To field): Enter submits, newlines become spaces.
+    single_line: bool,
+    wrap: bool,
+    font_family: SharedString,
+    font_size: Pixels,
+    padding: Point<Pixels>,
+    background: Hsla,
+    /// Ranges painted behind the text (search matches).
+    highlights: Vec<Range<usize>>,
 }
 
 impl Editor {
@@ -191,7 +209,112 @@ impl Editor {
             blink_epoch: 0,
             _blink: None,
             placeholder: "Start typing…".into(),
+            single_line: false,
+            wrap: true,
+            font_family: theme::SANS.into(),
+            font_size: px(theme::EDITOR_TEXT),
+            padding: point(px(18.), px(14.)),
+            background: c(colors::BG_APP),
+            highlights: Vec::new(),
         }
+    }
+
+    /// A one-line input field in the chrome's style.
+    pub fn single_line(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Editor {
+            single_line: true,
+            wrap: false,
+            placeholder: placeholder.into(),
+            font_size: px(values::TYPE_CONTROL),
+            padding: point(px(8.), px(0.)),
+            background: c(colors::BG_CONTROL),
+            ..Editor::new(cx)
+        }
+    }
+
+    pub fn set_wrap(&mut self, wrap: bool, cx: &mut Context<Self>) {
+        if self.wrap != wrap && !self.single_line {
+            self.wrap = wrap;
+            self.doc.scroll_x = px(0.);
+            self.autoscroll = true;
+            cx.notify();
+        }
+    }
+
+    pub fn set_font(&mut self, family: impl Into<SharedString>, size: Pixels, cx: &mut Context<Self>) {
+        self.font_family = family.into();
+        self.font_size = size;
+        self.autoscroll = true;
+        cx.notify();
+    }
+
+    pub fn set_highlights(&mut self, ranges: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        if self.highlights != ranges {
+            self.highlights = ranges;
+            cx.notify();
+        }
+    }
+
+    pub fn selection(&self) -> Range<usize> {
+        self.doc.selection.clone()
+    }
+
+    pub fn selected_text(&self) -> &str {
+        &self.doc.text[self.doc.selection.clone()]
+    }
+
+    /// Select `range` and scroll it into view (the caret goes to its end).
+    pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let len = self.doc.text.len();
+        self.doc.selection = range.start.min(len)..range.end.min(len);
+        self.doc.reversed = false;
+        self.goal_x = None;
+        self.after_move(cx);
+    }
+
+    /// Replace `range` with `text` as one undo step, leaving the caret after it.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.replace(range, text, false, cx);
+    }
+
+    /// Replace the whole text as one undo step (Replace All).
+    pub fn replace_all_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let caret = self.cursor().min(text.len());
+        let mut caret = caret;
+        while !text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        self.replace(0..self.doc.text.len(), text, false, cx);
+        self.doc.selection = caret..caret;
+    }
+
+    /// Set a field's text, without undo history, and select all of it.
+    pub fn set_field_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.replace(['\n', '\r'], " ");
+        self.doc = DocState { selection: 0..text.len(), text, ..Default::default() };
+        self.marked = None;
+        self.autoscroll = true;
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.doc.text.matches('\n').count() + 1
+    }
+
+    /// Put the caret at the start of 1-based `line`. Returns false if there is no such line.
+    pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
+        if line == 0 || line > self.line_count() {
+            return false;
+        }
+        let start = if line == 1 {
+            0
+        } else {
+            self.doc.text.match_indices('\n').nth(line - 2).map_or(0, |(i, _)| i + 1)
+        };
+        self.goal_x = None;
+        self.move_to(start, cx);
+        true
     }
 
     pub fn text(&self) -> &str {
@@ -220,6 +343,18 @@ impl Editor {
     /// Insert text at the caret, replacing the selection (Edit → Time/Date uses this).
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         self.replace(self.doc.selection.clone(), text, false, cx);
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.doc.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.doc.redo.is_empty()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.doc.selection.is_empty()
     }
 
     /// 1-based line and column of the caret, counted in logical lines and characters.
@@ -375,7 +510,7 @@ impl Editor {
 
     fn page_rows(&self) -> f32 {
         self.layout.as_ref().map_or(20., |l| {
-            ((l.bounds.size.height - PADDING.y * 2.) / l.line_height).floor().max(1.)
+            ((l.bounds.size.height - l.padding.y * 2.) / l.line_height).floor().max(1.)
         })
     }
 
@@ -406,11 +541,33 @@ impl Editor {
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line {
+            cx.emit(EditorEvent::Submit { reverse: false });
+            return;
+        }
+        self.replace(self.doc.selection.clone(), "\n", true, cx);
+    }
+
+    fn shift_newline(&mut self, _: &ShiftNewline, _: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line {
+            cx.emit(EditorEvent::Submit { reverse: true });
+            return;
+        }
         self.replace(self.doc.selection.clone(), "\n", true, cx);
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line {
+            cx.emit(EditorEvent::TabOut { reverse: false });
+            return;
+        }
         self.replace(self.doc.selection.clone(), "\t", true, cx);
+    }
+
+    fn back_tab(&mut self, _: &BackTab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line {
+            cx.emit(EditorEvent::TabOut { reverse: true });
+        }
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -591,7 +748,10 @@ impl Editor {
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
+            if self.single_line {
+                text = text.replace('\n', " ");
+            }
             self.replace(self.doc.selection.clone(), &text, false, cx);
         }
     }
@@ -636,12 +796,13 @@ impl Editor {
         self.after_move(cx);
     }
 
-    fn scroll_by(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+    fn scroll_by(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(layout) = self.layout.as_ref() else { return };
-        let max = layout.max_scroll();
-        let next = (self.doc.scroll_y - delta).clamp(px(0.), max);
-        if next != self.doc.scroll_y {
-            self.doc.scroll_y = next;
+        let x = (self.doc.scroll_x - delta.x).clamp(px(0.), layout.max_scroll_x());
+        let y = (self.doc.scroll_y - delta.y).clamp(px(0.), layout.max_scroll());
+        if x != self.doc.scroll_x || y != self.doc.scroll_y {
+            self.doc.scroll_x = x;
+            self.doc.scroll_y = y;
             cx.notify();
         }
     }
@@ -837,17 +998,19 @@ impl Render for Editor {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .size_full()
-            .bg(c(colors::BG_APP))
+            .bg(self.background)
             .text_color(c(colors::TEXT_BODY))
-            .font_family(theme::SANS)
-            .text_size(px(theme::EDITOR_TEXT))
-            .line_height(relative(theme::EDITOR_LEADING))
+            .font_family(self.font_family.clone())
+            .text_size(self.font_size)
+            .line_height(relative(if self.single_line { 1.3 } else { theme::EDITOR_LEADING }))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_word_left))
             .on_action(cx.listener(Self::delete_word_right))
             .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::shift_newline))
             .on_action(cx.listener(Self::tab))
+            .on_action(cx.listener(Self::back_tab))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::up))
@@ -884,7 +1047,7 @@ impl Render for Editor {
 
 // --- Layout ------------------------------------------------------------------------------
 
-/// One hard line of text (a paragraph), shaped and wrapped.
+/// One hard line of text (a paragraph), shaped and, when wrapping, wrapped.
 struct Paragraph {
     start: usize,
     top: Pixels,
@@ -895,9 +1058,11 @@ struct Paragraph {
 /// The shaped text of one frame, shared by painting, hit testing and caret movement.
 struct Layout {
     bounds: Bounds<Pixels>,
-    scroll_y: Pixels,
+    padding: Point<Pixels>,
+    scroll: Point<Pixels>,
     line_height: Pixels,
     paragraphs: Vec<Paragraph>,
+    content_width: Pixels,
     content_height: Pixels,
     text_len: usize,
 }
@@ -905,21 +1070,27 @@ struct Layout {
 impl Layout {
     /// Window coordinates → content coordinates (relative to the first glyph, unscrolled).
     fn to_content(&self, p: Point<Pixels>) -> Point<Pixels> {
-        point(
-            p.x - self.bounds.left() - PADDING.x,
-            p.y - self.bounds.top() - PADDING.y + self.scroll_y,
-        )
+        p - self.bounds.origin - self.padding + self.scroll
     }
 
     fn to_window(&self, p: Point<Pixels>) -> Point<Pixels> {
-        point(
-            p.x + self.bounds.left() + PADDING.x,
-            p.y + self.bounds.top() + PADDING.y - self.scroll_y,
+        p + self.bounds.origin + self.padding - self.scroll
+    }
+
+    fn view(&self) -> Size<Pixels> {
+        size(
+            (self.bounds.size.width - self.padding.x * 2.).max(px(1.)),
+            (self.bounds.size.height - self.padding.y * 2.).max(px(1.)),
         )
     }
 
     fn max_scroll(&self) -> Pixels {
-        (self.content_height + PADDING.y * 2. - self.bounds.size.height).max(px(0.))
+        (self.content_height - self.view().height).max(px(0.))
+    }
+
+    fn max_scroll_x(&self) -> Pixels {
+        // Room for the caret past the end of the longest line.
+        (self.content_width + px(2.) - self.view().width).max(px(0.))
     }
 
     /// Top-left of the caret position at `byte`, in content coordinates.
@@ -954,6 +1125,32 @@ impl Layout {
         };
         p.start + local.min(p.line.len())
     }
+
+    /// Rectangles (window coordinates) covering `range`, one per visual row.
+    fn range_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        let full_right = self.content_width.max(self.view().width);
+        let a = self.point_for(range.start);
+        let b = self.point_for(range.end);
+        let lh = self.line_height;
+        let mut rects = Vec::new();
+        let mut rect = |x0: Pixels, y: Pixels, x1: Pixels| {
+            let tl = self.to_window(point(x0, y));
+            let br = self.to_window(point(x1.max(x0 + px(4.)), y + lh));
+            rects.push(Bounds::from_corners(tl, br));
+        };
+        if a.y == b.y {
+            rect(a.x, a.y, b.x);
+        } else {
+            rect(a.x, a.y, full_right);
+            let mut y = a.y + lh;
+            while y < b.y {
+                rect(px(0.), y, full_right);
+                y += lh;
+            }
+            rect(px(0.), b.y, b.x);
+        }
+        rects
+    }
 }
 
 struct EditorElement {
@@ -963,10 +1160,10 @@ struct EditorElement {
 struct PrepaintState {
     layout: Rc<Layout>,
     hitbox: Hitbox,
-    selection: Vec<PaintQuad>,
+    quads: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
     placeholder: Option<WrappedLine>,
-    scrollbar: Option<PaintQuad>,
+    scrollbars: Vec<PaintQuad>,
 }
 
 impl IntoElement for EditorElement {
@@ -1013,7 +1210,6 @@ impl Element for EditorElement {
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = style.line_height_in_pixels(window.rem_size());
-        let wrap_width = (bounds.size.width - PADDING.x * 2.).max(px(40.));
         let base_run = TextRun {
             len: 0,
             font: style.font(),
@@ -1031,21 +1227,32 @@ impl Element for EditorElement {
         let selection = editor.doc.selection.clone();
         let cursor = editor.cursor();
         let placeholder_text = editor.placeholder.clone();
+        let highlights = editor.highlights.clone();
+        let mut padding = editor.padding;
+        if editor.single_line {
+            // Centre the one line vertically in whatever height the field has.
+            padding.y = ((bounds.size.height - line_height) / 2.).max(px(0.));
+        }
+        let wrap_width =
+            editor.wrap.then(|| (bounds.size.width - padding.x * 2.).max(px(40.)));
 
         // Shape each hard line on its own so byte offsets stay exact.
         let mut paragraphs = Vec::new();
         let mut top = px(0.);
         let mut start = 0;
+        let mut content_width = px(0.);
         for piece in text.split('\n') {
             let end = start + piece.len();
             let runs = runs_for(&base_run, start..end, marked.as_ref());
             let line = window
                 .text_system()
-                .shape_text(SharedString::from(piece.to_owned()), font_size, &runs, Some(wrap_width), None)
+                .shape_text(SharedString::from(piece.to_owned()), font_size, &runs, wrap_width, None)
                 .ok()
                 .and_then(|mut lines| lines.pop())
                 .unwrap_or_default();
-            let height = line.size(line_height).height.max(line_height);
+            let size = line.size(line_height);
+            content_width = content_width.max(size.width);
+            let height = size.height.max(line_height);
             paragraphs.push(Paragraph { start, top, height, line });
             top += height;
             start = end + 1;
@@ -1053,63 +1260,63 @@ impl Element for EditorElement {
 
         let mut layout = Layout {
             bounds,
-            scroll_y: px(0.),
+            padding,
+            scroll: point(px(0.), px(0.)),
             line_height,
             paragraphs,
+            content_width,
             content_height: top,
             text_len: text.len(),
         };
 
         // Scroll: keep the caret in view after edits and moves, and clamp after resizes.
-        let scroll_y = self.editor.update(cx, |editor, _| {
-            let max = layout.max_scroll();
-            let mut scroll_y = editor.doc.scroll_y.clamp(px(0.), max);
+        let view = layout.view();
+        let scroll = self.editor.update(cx, |editor, _| {
+            let (max_x, max_y) = (layout.max_scroll_x(), layout.max_scroll());
+            let mut x = editor.doc.scroll_x.clamp(px(0.), max_x);
+            let mut y = editor.doc.scroll_y.clamp(px(0.), max_y);
             if editor.autoscroll {
                 editor.autoscroll = false;
                 let caret = layout.point_for(cursor);
-                let view_top = scroll_y;
-                let view_height = bounds.size.height - PADDING.y * 2.;
-                if caret.y < view_top {
-                    scroll_y = caret.y;
-                } else if caret.y + line_height > view_top + view_height {
-                    scroll_y = caret.y + line_height - view_height;
+                if caret.y < y {
+                    y = caret.y;
+                } else if caret.y + line_height > y + view.height {
+                    y = caret.y + line_height - view.height;
                 }
-                scroll_y = scroll_y.clamp(px(0.), max);
+                let margin = px(24.).min(view.width / 4.);
+                if caret.x < x + margin {
+                    x = caret.x - margin;
+                } else if caret.x > x + view.width - margin {
+                    x = caret.x - view.width + margin;
+                }
+                x = x.clamp(px(0.), max_x);
+                y = y.clamp(px(0.), max_y);
             }
-            editor.doc.scroll_y = scroll_y;
-            scroll_y
+            editor.doc.scroll_x = x;
+            editor.doc.scroll_y = y;
+            point(x, y)
         });
-        layout.scroll_y = scroll_y;
+        layout.scroll = scroll;
 
-        // Selection: one rectangle per visual row.
-        let mut selection_quads = Vec::new();
+        // Search matches, then the selection, both behind the text.
+        let mut quads = Vec::new();
+        let match_color = theme::ca(colors::ACCENT, 0.28);
+        for range in highlights.iter().filter(|r| r.end <= text.len()) {
+            for rect in layout.range_rects(range.clone()) {
+                quads.push(fill(rect, match_color).corner_radii(px(2.)));
+            }
+        }
         if !selection.is_empty() && marked.is_none() {
-            let full_right = wrap_width;
-            let a = layout.point_for(selection.start);
-            let b = layout.point_for(selection.end);
-            let color = c(theme::EDITOR_SELECTION);
-            let mut rect = |x0: Pixels, y: Pixels, x1: Pixels| {
-                let tl = layout.to_window(point(x0, y));
-                let br = layout.to_window(point(x1.max(x0 + px(4.)), y + line_height));
-                selection_quads.push(fill(Bounds::from_corners(tl, br), color));
-            };
-            if a.y == b.y {
-                rect(a.x, a.y, b.x);
-            } else {
-                rect(a.x, a.y, full_right);
-                let mut y = a.y + line_height;
-                while y < b.y {
-                    rect(px(0.), y, full_right);
-                    y += line_height;
-                }
-                rect(px(0.), b.y, b.x);
+            for rect in layout.range_rects(selection.clone()) {
+                quads.push(fill(rect, c(theme::EDITOR_SELECTION)));
             }
         }
 
         let caret = (focused && caret_on && selection.is_empty()).then(|| {
             let pos = layout.to_window(layout.point_for(cursor));
+            let inset = (line_height * 0.15).round();
             fill(
-                Bounds::new(point(pos.x, pos.y + px(2.)), size(CARET_WIDTH, line_height - px(4.))),
+                Bounds::new(point(pos.x, pos.y + inset), size(CARET_WIDTH, line_height - inset * 2.)),
                 c(colors::TEXT_PRIMARY),
             )
         });
@@ -1118,31 +1325,45 @@ impl Element for EditorElement {
             let run = TextRun { len: placeholder_text.len(), color: c(colors::TEXT_FAINT), ..base_run.clone() };
             window
                 .text_system()
-                .shape_text(placeholder_text, font_size, &[run], Some(wrap_width), None)
+                .shape_text(placeholder_text, font_size, &[run], wrap_width, None)
                 .ok()
                 .and_then(|mut l| l.pop())
                 .unwrap_or_default()
         });
 
-        let scrollbar = (layout.max_scroll() > px(0.)).then(|| {
-            let total = layout.content_height + PADDING.y * 2.;
-            let view = bounds.size.height;
-            let thumb_h = (view * (view / total)).max(px(24.));
-            let thumb_top = (view - thumb_h) * (scroll_y / layout.max_scroll());
-            fill(
-                Bounds::new(
-                    point(bounds.right() - px(8.), bounds.top() + thumb_top + px(2.)),
-                    size(px(5.), thumb_h - px(4.)),
-                ),
-                c(colors::BORDER_STRONG),
-            )
-            .corner_radii(px(2.5))
-        });
+        // Thin scrollbars: vertical on the right, horizontal along the bottom.
+        let mut scrollbars = Vec::new();
+        let thumb = |track: Pixels, total: Pixels, offset: Pixels, max: Pixels| {
+            let len = (track * (track / total)).max(px(24.)).min(track);
+            (len, (track - len) * (offset / max))
+        };
+        if layout.max_scroll() > px(0.) {
+            let total = layout.content_height + padding.y * 2.;
+            let (len, at) = thumb(bounds.size.height, total, scroll.y, layout.max_scroll());
+            scrollbars.push(
+                fill(
+                    Bounds::new(point(bounds.right() - px(8.), bounds.top() + at + px(2.)), size(px(5.), len - px(4.))),
+                    c(colors::BORDER_STRONG),
+                )
+                .corner_radii(px(2.5)),
+            );
+        }
+        if layout.max_scroll_x() > px(0.) && !self.editor.read(cx).single_line {
+            let total = layout.content_width + px(2.) + padding.x * 2.;
+            let (len, at) = thumb(bounds.size.width, total, scroll.x, layout.max_scroll_x());
+            scrollbars.push(
+                fill(
+                    Bounds::new(point(bounds.left() + at + px(2.), bounds.bottom() - px(8.)), size(len - px(4.), px(5.))),
+                    c(colors::BORDER_STRONG),
+                )
+                .corner_radii(px(2.5)),
+            );
+        }
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let layout = Rc::new(layout);
         self.editor.update(cx, |editor, _| editor.layout = Some(layout.clone()));
-        PrepaintState { layout, hitbox, selection: selection_quads, caret, placeholder, scrollbar }
+        PrepaintState { layout, hitbox, quads, caret, placeholder, scrollbars }
     }
 
     fn paint(
@@ -1161,7 +1382,7 @@ impl Element for EditorElement {
 
         let layout = state.layout.clone();
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-            for quad in state.selection.drain(..) {
+            for quad in state.quads.drain(..) {
                 window.paint_quad(quad);
             }
             if let Some(placeholder) = &state.placeholder {
@@ -1174,7 +1395,7 @@ impl Element for EditorElement {
                     cx,
                 );
             }
-            let view_top = layout.scroll_y - PADDING.y;
+            let view_top = layout.scroll.y - layout.padding.y;
             let view_bottom = view_top + bounds.size.height;
             for p in &layout.paragraphs {
                 if p.top + p.height < view_top || p.top > view_bottom {
@@ -1192,7 +1413,7 @@ impl Element for EditorElement {
             if let Some(caret) = state.caret.take() {
                 window.paint_quad(caret);
             }
-            if let Some(bar) = state.scrollbar.take() {
+            for bar in state.scrollbars.drain(..) {
                 window.paint_quad(bar);
             }
         });
@@ -1224,10 +1445,21 @@ impl Element for EditorElement {
         let hitbox = state.hitbox.clone();
         let editor = self.editor.clone();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                let delta = event.delta.pixel_delta(layout.line_height).y;
-                editor.update(cx, |e, cx| e.scroll_by(delta, cx));
+            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                return;
             }
+            let mut delta = event.delta.pixel_delta(layout.line_height);
+            if event.modifiers.control {
+                if delta.y != px(0.) {
+                    let step = if delta.y > px(0.) { 1 } else { -1 };
+                    editor.update(cx, |_, cx| cx.emit(EditorEvent::Zoom(step)));
+                }
+                return;
+            }
+            if event.modifiers.shift && delta.x == px(0.) {
+                delta = point(delta.y, px(0.));
+            }
+            editor.update(cx, |e, cx| e.scroll_by(delta, cx));
         });
     }
 }

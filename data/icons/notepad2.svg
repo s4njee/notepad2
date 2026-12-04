@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Notepad2: a spiral pad on a Blackbird graphite tile, with an indigo binding. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2227"/>
+      <stop offset="1" stop-color="#131619"/>
+    </linearGradient>
+    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f1f2f4"/>
+      <stop offset="1" stop-color="#d6d9dd"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#tile)" stroke="#2b3036" stroke-width="2"/>
+  <rect x="30" y="30" width="68" height="76" rx="7" fill="url(#page)"/>
+  <path d="M30 37a7 7 0 0 1 7-7h54a7 7 0 0 1 7 7v9H30z" fill="#4452b0"/>
+  <g fill="#131619">
+    <circle cx="42" cy="38" r="3"/><circle cx="54" cy="38" r="3"/><circle cx="66" cy="38" r="3"/><circle cx="78" cy="38" r="3"/><circle cx="90" cy="38" r="3"/>
+  </g>
+  <g stroke="#d6d9dd" stroke-width="3" stroke-linecap="round">
+    <path d="M42 23v15M54 23v15M66 23v15M78 23v15M90 23v15"/>
+  </g>
+  <g stroke="#8a9099" stroke-width="4" stroke-linecap="round">
+    <path d="M40 60h48M40 72h40M40 84h46M40 96h28"/>
+  </g>
+</svg>

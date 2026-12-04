@@ -3,6 +3,7 @@
 //! ```text
 //! <data dir>/notes/<id>.txt
 //! <data dir>/index.json      { "version": 1, "notes": [{ "id", "created", "updated" }] }
+//! <data dir>/trash/<id>.txt  a deleted note, and <id>.json its timestamps
 //! ```
 //!
 //! The text file is the source of truth for a note's content and the index for its
@@ -71,7 +72,72 @@ impl Note {
 
 /// The first non-empty line, trimmed; empty when the note is blank.
 pub fn title_of(text: &str) -> &str {
-    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+    &text[title_range(text)]
+}
+
+/// Where [`title_of`] lies in `text`: the trimmed first non-empty line, or `0..0`.
+pub fn title_range(text: &str) -> std::ops::Range<usize> {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let body = trimmed.trim_end();
+        if !body.is_empty() {
+            let from = start + (line.len() - trimmed.len());
+            return from..from + body.len();
+        }
+        start += line.len();
+    }
+    0..0
+}
+
+/// The largest file Import will take.
+pub const IMPORT_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Turn an imported file's bytes into note text: no byte-order mark, `\n` line ends,
+/// invalid UTF-8 replaced. Files that look binary (a NUL byte early on) are refused.
+pub fn decode_text(bytes: &[u8]) -> Result<String, &'static str> {
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Err("it doesn't look like a text file");
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = String::from_utf8_lossy(bytes);
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// A file name for exporting a note titled `title`: safe on any file system, `.txt`.
+pub fn export_file_name(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { ' ' } else { c })
+        .collect();
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = joined.trim_matches('.').trim();
+    let mut name = if trimmed.is_empty() { "Untitled".to_owned() } else { trimmed.to_owned() };
+    if name.chars().count() > 60 {
+        name = name.chars().take(60).collect::<String>().trim_end().to_owned();
+    }
+    format!("{name}.txt")
+}
+
+/// A note moved to the trash, kept in memory so Undo Delete can bring it back.
+#[derive(Clone, Debug)]
+pub struct Trashed {
+    pub meta: NoteMeta,
+    pub text: String,
+}
+
+#[derive(Serialize)]
+struct TrashMeta<'a> {
+    #[serde(flatten)]
+    meta: &'a NoteMeta,
+    deleted: Timestamp,
+}
+
+impl Trashed {
+    /// The trash's `<id>.json`: the note's timestamps and when it was deleted.
+    pub fn meta_json(&self, deleted: Timestamp) -> String {
+        serde_json::to_string_pretty(&TrashMeta { meta: &self.meta, deleted }).expect("meta serializes")
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,6 +190,7 @@ impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Store> {
         let dir = dir.into();
         fs::create_dir_all(dir.join("notes"))?;
+        fs::create_dir_all(dir.join("trash"))?;
 
         let index_path = dir.join("index.json");
         let index: Vec<NoteMeta> = match fs::read_to_string(&index_path) {
@@ -223,6 +290,29 @@ impl Store {
     pub fn forget(&mut self, id: &NoteId) -> Option<Note> {
         let ix = self.position(id)?;
         Some(self.notes.remove(ix))
+    }
+
+    /// Take a note out of the store for the trash. The caller writes the trash copy and
+    /// then sends [`Store::save_job`] for the id, which removes the note's file.
+    pub fn trash(&mut self, id: &NoteId) -> Option<Trashed> {
+        let note = self.forget(id)?;
+        Some(Trashed { meta: note.meta, text: note.text })
+    }
+
+    /// The trash copy of a note: its text and its metadata.
+    pub fn trash_paths(&self, id: &NoteId) -> (PathBuf, PathBuf) {
+        let trash = self.dir.join("trash");
+        (trash.join(format!("{}.txt", id.0)), trash.join(format!("{}.json", id.0)))
+    }
+
+    /// Put a trashed note back. It comes back unsaved, so the next save rewrites it.
+    pub fn restore(&mut self, trashed: Trashed) -> NoteId {
+        let id = trashed.meta.id.clone();
+        if self.get(&id).is_none() {
+            self.notes.push(Note { meta: trashed.meta, text: trashed.text, revision: 1, saved_revision: 0 });
+            self.sort();
+        }
+        id
     }
 
     pub fn note_path(&self, id: &NoteId) -> PathBuf {
@@ -360,6 +450,56 @@ mod tests {
         let job = store.save_job(id);
         job.run().unwrap();
         store.mark_saved(id, job.revision);
+    }
+
+    #[test]
+    fn title_range_finds_the_first_line_with_text() {
+        assert_eq!(title_range("  \n\t Hello there  \nnext"), 5..16);
+        assert_eq!(title_of("  \n\t Hello there  \nnext"), "Hello there");
+        assert_eq!(title_range("one"), 0..3);
+        assert_eq!(title_range(" \n \n"), 0..0);
+        assert_eq!(title_range("a\r\nb"), 0..1);
+    }
+
+    #[test]
+    fn decodes_imported_text() {
+        assert_eq!(decode_text(b"\xef\xbb\xbfone\r\ntwo\rthree"), Ok("one\ntwo\nthree".into()));
+        assert_eq!(decode_text(b"caf\xe9"), Ok("caf\u{fffd}".into()));
+        assert!(decode_text(b"PK\x03\x04\0\0").is_err());
+    }
+
+    #[test]
+    fn export_names_are_safe() {
+        assert_eq!(export_file_name("Groceries: week 3/4"), "Groceries week 3 4.txt");
+        assert_eq!(export_file_name(""), "Untitled.txt");
+        assert_eq!(export_file_name("..."), "Untitled.txt");
+        assert_eq!(export_file_name(&"x".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    fn trash_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let id = store.create(ts("2026-12-01T10:00:00Z"));
+        store.set_text(&id, "keep me", Timestamp::now());
+        save(&mut store, &id);
+
+        let trashed = store.trash(&id).unwrap();
+        let (txt, json) = store.trash_paths(&id);
+        write_atomic(&txt, trashed.text.as_bytes()).unwrap();
+        write_atomic(&json, trashed.meta_json(Timestamp::now()).as_bytes()).unwrap();
+        store.save_job(&id).run().unwrap();
+        assert!(!store.note_path(&id).exists());
+        assert_eq!(fs::read_to_string(&txt).unwrap(), "keep me");
+        assert!(fs::read_to_string(&json).unwrap().contains("\"deleted\""));
+        assert!(Store::open(dir.path()).unwrap().notes().is_empty());
+
+        assert_eq!(store.restore(trashed), id);
+        assert!(store.get(&id).unwrap().is_dirty());
+        save(&mut store, &id);
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.get(&id).unwrap().text, "keep me");
+        assert_eq!(reopened.get(&id).unwrap().meta.created, ts("2026-12-01T10:00:00Z"));
     }
 
     #[test]

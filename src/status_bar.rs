@@ -20,6 +20,10 @@ impl Notepad {
             SaveStatus::Failed(e) => (Some(colors::STATUS_ERROR), format!("Couldn't save: {e}")),
         };
         let failed = matches!(self.status, SaveStatus::Failed(_));
+        let (dot, label) = match &self.notice {
+            Some(notice) => (None, notice.to_string()),
+            None => (dot, label),
+        };
         let (line, col) = self.line_col;
         let cell = |text: String| {
             div()
@@ -63,6 +67,6 @@ impl Notepad {
             )
             .child(cell(format!("Ln {line}, Col {col}")))
             .child(cell("UTF-8".into()))
-            .child(cell("100%".into()))
+            .child(cell(format!("{}%", self.settings.zoom)))
     }
 }

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Notepad2
+GenericName=Text Editor
+Comment=Timestamped notes that save as you type
+Exec=notepad2
+Icon=notepad2
+Terminal=false
+Categories=Utility;TextEditor;
+Keywords=notes;notepad;text;editor;
+StartupWMClass=notepad2
+StartupNotify=true

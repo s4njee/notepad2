@@ -93,7 +93,7 @@ Generate `src/theme/tokens.rs` from `design/tokens.json` with a `build.rs` (or a
 - Entries are sorted **newest created first** and grouped under day headings: Today, Yesterday, This week (two to six days ago), then one heading per month (`November`, or `March 2025` for earlier years). Sorting by creation time means the entry you are typing in does not jump to the top on every keystroke.
 - The timestamp shown is the creation time: `09:41` for today, `Thu 3 Dec, 21:02` for older notes. Hovering shows created and last-edited times in full.
 - Click to open; Up/Down move through the list when the sidebar has focus; Ctrl+Tab / Ctrl+Shift+Tab move to the next or previous note from anywhere.
-- Right-click an entry: Rename (edits the first line), Export…, Delete. Delete moves the note to `trash/` and can be undone from Edit → Undo Delete; nothing is ever removed outright from the UI.
+- Right-click an entry: Rename (edits the first line), Export…, Delete. Delete moves the note to `trash/` and can be undone from Edit → Undo Delete (for notes deleted since the app started); nothing is ever removed outright from the UI, and `trash/` keeps every deleted note for recovery by hand. Right-clicking the editor gives Notepad's Undo, Cut, Copy, Paste, Delete and Select All.
 - View → Sidebar (Ctrl+B) hides it, giving the plain Notepad look.
 - A note that is still empty when you leave it is discarded, so pressing New Note by accident leaves no litter.
 
@@ -117,13 +117,13 @@ Generate `src/theme/tokens.rs` from `design/tokens.json` with a `build.rs` (or a
 
 | Menu | Items |
 |---|---|
-| File | New Note (Ctrl+N), Import…, Export… (Ctrl+Shift+S), Delete Note, Exit (Ctrl+Q) |
+| File | New Note (Ctrl+N), Import… (Ctrl+O), Export… (Ctrl+Shift+S), Rename… (F2), Delete Note, Exit (Ctrl+Q) |
 | Edit | Undo (Ctrl+Z), Redo (Ctrl+Y), Cut, Copy, Paste, Delete, Find…, Find Next, Replace…, Go To…, Select All, Time/Date (F5), Undo Delete |
 | Format | Word Wrap, Font… |
 | View | Sidebar (Ctrl+B), Status Bar, Zoom ▸ |
 | Help | About Notepad2 |
 
-Menus open on click or Alt+letter, close on Esc, and move with the arrow keys, as Notepad's did.
+Menus open on click or Alt+letter (F10 opens File), switch on hover while one is open, close on Esc or a click elsewhere, and move with the arrow keys; a letter runs the item with that access key. Access keys are always underlined, as in Windows 98. Unavailable items are greyed out (Cut with no selection, Undo with nothing to undo).
 
 ## 4. Storage
 
@@ -134,7 +134,7 @@ Notes live in the XDG data directory, found with the `directories` crate:
   notes/
     01JEX3…QZ.txt        one plain UTF-8 file per note, readable without the app
   index.json             metadata for every note
-  trash/                 deleted notes and their metadata
+  trash/                 deleted notes (<id>.txt) and their timestamps (<id>.json)
   settings.json          font, zoom, word wrap, sidebar width and visibility, window size
 ```
 
@@ -226,16 +226,21 @@ Each milestone ends with the app building, `cargo clippy -- -D warnings` clean, 
 | M1 | Store | `NoteStore` creates, lists, updates, deletes and reconciles notes in a temp dir; unit tests cover atomic writes and reconcile | Done (`src/store.rs`, 12 tests) |
 | M2 | Editor | One note opens in the editor; typing, selection, clipboard, undo, IME work; Ln/Col in the status bar | Done (`src/editor.rs`); IME not yet tried with a real input method |
 | M3 | Sidebar and autosave | Sidebar lists notes grouped by day; New Note works; edits save after 750 ms and on switch, blur and quit; status bar shows the save state; empty notes are discarded | Done; checked by driving the app with xdotool |
-| M4 | Notepad chrome | Custom title bar, menu bar with access keys and keyboard navigation, all menu items wired to actions | Next |
-| M5 | Notepad features | Find, Replace, Go To, Time/Date, Word Wrap, Font…, Zoom, View → Sidebar / Status Bar, settings persisted | F5 Time/Date and Ctrl+B sidebar toggle done early |
-| M6 | Polish | Delete to trash with undo, Import/Export, context menu, sidebar resize, `.LOG` easter egg, `.desktop` file and icon | |
+| M4 | Notepad chrome | Custom title bar, menu bar with access keys and keyboard navigation, all menu items wired to actions | Done (`title_bar.rs`, `menu_bar.rs`, `about.rs`). Items for M6 features are greyed out until built |
+| M5 | Notepad features | Find, Replace, Go To, Time/Date, Word Wrap, Font…, Zoom, View → Sidebar / Status Bar, settings persisted | Done (`find.rs`, `goto.rs`, `font_dialog.rs`, `dialog.rs`, `settings.rs`). Settings live in `settings.json` beside the notes, including the window's size, position and maximized state |
+| M6 | Polish | Delete to trash with undo, Import/Export, context menu, sidebar resize, `.LOG` easter egg, `.desktop` file and icon | Done (`notes.rs`, context menus in `menu_bar.rs`, `data/`, `tools/install.sh`). Import and Export use the desktop portal's file dialog |
 
 Run it with `cargo run`. `NOTEPAD2_DATA=/some/dir` points it at another notes folder (handy for testing), and `NOTEPAD2_LOG=info` turns on logging.
+
+### Installing
+
+`tools/install.sh` builds a release binary and installs it for the current user: `~/.local/bin/notepad2`, the launcher `~/.local/share/applications/notepad2.desktop` and the icon `data/icons/notepad2.svg`. `tools/install.sh --uninstall` removes them and leaves the notes alone.
 
 ## 7. Testing
 
 - **Unit** (`store.rs`, `autosave.rs`): create/update/delete; reconcile with stray files and missing files; a write that fails midway leaves the old file intact; title derivation (blank lines, whitespace-only notes, very long first lines); day grouping across midnight and time zones.
 - **GPUI tests** (`gpui::TestAppContext` with `test-support`): typing schedules exactly one save after the debounce; switching notes flushes the pending save; empty notes are discarded; New Note selects and focuses the new note.
+- **Driving the app**: run it under XWayland (`env -u WAYLAND_DISPLAY`) so `xdotool` can send keys and clicks. Take screenshots with `spectacle -b -n -a` (what the compositor shows): ImageMagick's `import` reads XWayland's copy of the window, which can lag behind by several frames.
 - **Manual checklist** before each milestone closes: Wayland and X11; HiDPI scaling at 1× and 2×; IME (e.g. fcitx5 with a CJK input method); kill the process with `kill -9` mid-typing and confirm at most 750 ms of text is lost.
 
 ## 8. Open questions
