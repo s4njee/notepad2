@@ -1,0 +1,33 @@
+[package]
+name = "notepad2"
+description = "A Notepad-style note-taking app with a timestamped sidebar and autosave (GPUI, Blackbird design system)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+license = "MIT"
+
+[dependencies]
+# Pinned to the GPUI build Blackbird uses, so fixes carry across.
+gpui = { package = "gpui-pre", version = "=0.3.5" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.5", features = ["wayland", "x11", "font-kit"] }
+anyhow = "1"
+async-channel = "2"
+dirs = "7"
+fastrand = "2"
+jiff = { version = "0.2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1"
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.5", features = ["test-support"] }
+tempfile = "3"
+
+[build-dependencies]
+serde_json = "1"
+
+[profile.dev.package."*"]
+opt-level = 2
