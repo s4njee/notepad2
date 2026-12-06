@@ -1,36 +1,35 @@
 //! Client-side window decorations: Notepad's title bar (icon, `<note> - Notepad2`,
-//! minimize / maximize / close) painted in Blackbird colors, and the frame around the window
-//! (rounded corners, shadow, resize edges).
+//! minimize / maximize / close) painted in the theme's colours, and the frame around the
+//! window (rounded corners and a shadow, or in classic a raised 3D frame; resize edges).
 //!
 //! When the compositor insists on server-side decorations, the frame and title bar are left
 //! out and only the window title is set.
 
 use gpui::{
-    AnyElement, BoxShadow, Context, CursorStyle, Decorations, FontWeight, HitboxBehavior,
-    MouseButton, Pixels, Point, ResizeEdge, Size, Tiling, Window, canvas, div, point,
-    prelude::*, px, svg,
+    AnyElement, App, Context, CursorStyle, Decorations, FontWeight, HitboxBehavior, MouseButton,
+    Pixels, Point, ResizeEdge, Size, Tiling, Window, canvas, div, point, prelude::*, px, svg,
 };
 
 use crate::{
     app::{Notepad, Quit},
-    theme::{c, ca, colors, values},
+    theme::{ActiveTheme, Bevel, Theme},
 };
 
 /// The shadow (and resize grab area) around a floating window.
 const SHADOW: Pixels = px(10.);
-const TITLE_HEIGHT: Pixels = px(32.);
-const CLOSE_HOVER: u32 = 0xc4402f;
 
 impl Notepad {
     /// Wrap the window's content in the client-side frame, if this window has one.
-    pub(crate) fn render_frame(&mut self, content: AnyElement, window: &mut Window) -> AnyElement {
+    pub(crate) fn render_frame(&mut self, content: AnyElement, window: &mut Window, cx: &App) -> AnyElement {
+        let t = *cx.theme();
         let decorations = window.window_decorations();
         let Decorations::Client { tiling } = decorations else {
             window.set_client_inset(px(0.));
             return div().size_full().child(content).into_any_element();
         };
         window.set_client_inset(if tiling.is_tiled() { px(0.) } else { SHADOW });
-        let radius = px(values::RADIUS_WINDOW);
+        let radius = px(t.radius_window);
+        let classic = t.classic;
 
         div()
             .id("window-frame")
@@ -66,66 +65,83 @@ impl Notepad {
                     window.start_window_resize(edge);
                 }
             })
-            .child(
-                div()
+            .child({
+                let inner = div()
+                    .relative()
                     .size_full()
                     .cursor(CursorStyle::Arrow)
                     .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                    .overflow_hidden()
-                    .when(!tiling.is_tiled(), |d| {
-                        d.rounded(radius)
-                            .border_1()
-                            .border_color(c(colors::BORDER_STRONG))
-                            .shadow(vec![
-                                BoxShadow::new(px(0.), px(2.), ca(0x000000, 0.45)).blur_radius(SHADOW * 0.8),
-                            ])
-                    })
-                    .child(content),
-            )
+                    .overflow_hidden();
+                if classic {
+                    // A Windows frame: 3D edge, then a ring of face colour.
+                    let inner = inner.bg(t.chrome_bg).when(!tiling.is_tiled(), |d| d.p(px(4.)));
+                    t.bevel(inner.child(content), Bevel::Window)
+                } else {
+                    inner
+                        .when(!tiling.is_tiled(), |d| {
+                            d.rounded(radius).border_1().border_color(t.border_strong).shadow(t.drop_shadow(2., 8.))
+                        })
+                        .child(content)
+                }
+            })
             .into_any_element()
     }
 
     pub(crate) fn render_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = *cx.theme();
         let maximized = window.is_maximized();
         let tiled = matches!(window.window_decorations(), Decorations::Client { tiling } if tiling.is_tiled());
-        let radius = if tiled { px(0.) } else { px(values::RADIUS_WINDOW) };
+        let radius = if tiled { px(0.) } else { px(t.radius_window) };
         let active = window.is_window_active();
         let title = self.title().to_owned();
 
         let caption_button = |id: &'static str, icon: &'static str, close: bool| {
-            let hover_glyph = c(if close { 0xffffff } else { colors::TEXT_PRIMARY });
-            div()
+            let button = div()
                 .id(id)
                 .group(id)
-                .w(px(44.))
-                .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .hover(|d| d.bg(c(if close { CLOSE_HOVER } else { colors::BG_CONTROL_ACTIVE })))
                 // Don't start a window drag from a button.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    svg()
-                        .path(icon)
-                        .size(px(14.))
-                        .text_color(c(colors::TEXT_MUTED))
-                        .group_hover(id, |s| s.text_color(hover_glyph)),
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            if t.classic {
+                // Windows 98: small raised grey buttons with black glyphs.
+                t.bevel(
+                    button
+                        .relative()
+                        .w(px(16.))
+                        .h(px(14.))
+                        .bg(t.control_bg)
+                        .child(svg().path(icon).size(px(10.)).text_color(t.text)),
+                    Bevel::Raised,
                 )
+            } else {
+                let hover_glyph = if close { gpui::white() } else { t.text_strong };
+                button
+                    .w(px(44.))
+                    .h_full()
+                    .hover(|d| d.bg(if close { t.close_hover } else { t.control_hover }))
+                    .child(
+                        svg()
+                            .path(icon)
+                            .size(px(14.))
+                            .text_color(t.text_muted)
+                            .group_hover(id, |s| s.text_color(hover_glyph)),
+                    )
+            }
         };
 
         div()
             .id("title-bar")
-            .h(TITLE_HEIGHT)
+            .h(px(t.height_title))
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(c(colors::BG_DESKTOP_TOOLBAR))
-            .border_b_1()
-            .border_color(c(colors::BORDER_ROW))
+            .bg(t.title_background(active))
+            .when(!t.classic, |d| d.border_b_1().border_color(t.border_row))
             .rounded_t(radius)
-            .pl(px(10.))
-            .gap(px(8.))
+            .pl(px(if t.classic { 3. } else { 10. }))
+            .gap(px(if t.classic { 4. } else { 8. }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, _, _, _| app.title_drag = true),
@@ -145,21 +161,32 @@ impl Notepad {
             .on_mouse_down(MouseButton::Right, |event, window, _| {
                 window.show_window_menu(event.position);
             })
-            .child(app_icon())
+            .child(app_icon(&t))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(values::TYPE_CONTROL))
-                    .text_color(c(if active { colors::TEXT_SECONDARY } else { colors::TEXT_FAINT }))
+                    .text_size(px(t.type_control))
+                    .text_color(match (t.classic, active) {
+                        (true, true) => t.title_text,
+                        (true, false) => t.title_text_inactive,
+                        (false, true) => t.text_secondary,
+                        (false, false) => t.text_faint,
+                    })
                     .child(
                         div()
                             .flex()
                             .child(
                                 div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }))
+                                    .font_weight(if t.classic { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                                    .text_color(if t.classic {
+                                        if active { t.title_text } else { t.title_text_inactive }
+                                    } else if active {
+                                        t.text_strong
+                                    } else {
+                                        t.text_muted
+                                    })
                                     .truncate()
                                     .child(title),
                             )
@@ -170,6 +197,7 @@ impl Notepad {
                 div()
                     .h_full()
                     .flex()
+                    .when(t.classic, |d| d.items_center().pr(px(2.)))
                     .child(
                         caption_button("minimize", "icons/minimize.svg", false)
                             .on_click(|_, window, _| window.minimize_window()),
@@ -180,6 +208,7 @@ impl Notepad {
                     )
                     .child(
                         caption_button("close", "icons/close.svg", true)
+                            .when(t.classic, |d| d.ml(px(2.)))
                             .when(!tiled, |d| d.rounded_tr(radius))
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(Quit), cx)),
                     ),
@@ -187,18 +216,25 @@ impl Notepad {
     }
 }
 
-/// Notepad's icon, drawn: a page with a coloured binding and three ruled lines.
-fn app_icon() -> impl IntoElement {
-    let line = |w: f32| div().h(px(1.)).w(px(w)).bg(c(colors::TEXT_SECONDARY));
+/// Notepad's icon, drawn: a page with a coloured binding and three ruled lines. Classic
+/// draws Notepad's own: a white page with a blue binding.
+fn app_icon(t: &Theme) -> impl IntoElement {
+    let (page, ink, binding) = if t.classic {
+        (gpui::white(), gpui::black(), t.title_bg_end)
+    } else {
+        (t.control_hover, t.text_secondary, t.focus)
+    };
+    let line = move |w: f32| div().h(px(1.)).w(px(w)).bg(ink);
     div()
         .w(px(14.))
         .h(px(16.))
         .flex_shrink_0()
-        .rounded(px(2.))
-        .bg(c(colors::BG_CONTROL_ACTIVE))
+        .rounded(px(if t.classic { 0. } else { 2. }))
+        .bg(page)
         .border_1()
         .border_t(px(3.))
-        .border_color(c(colors::ACCENT_TEXT_INDIGO))
+        .border_color(if t.classic { ink } else { binding })
+        .when(t.classic, |d| d.border_t(px(3.)))
         .child(
             div()
                 .pt(px(1.))

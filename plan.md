@@ -1,6 +1,6 @@
 # Notepad2: plan
 
-A small desktop note-taking app in Rust and GPUI. It looks and behaves like `notepad.exe` from Windows 98 and XP (one window, a menu bar, a plain-text editing area and a status bar), painted in the Blackbird design system. Two things are new compared with Notepad:
+A small desktop note-taking app in Rust and GPUI. It keeps the single window, menu bar and status bar of `notepad.exe`, with a visual Markdown editor for new notes. Blackbird is the default theme, with mkit and classic Windows looks to choose from (see [Themes](#themes)). The [Markdown implementation plan](plan-markdown.md) describes the migration from plain-text editing. Two other features are new compared with Notepad:
 
 - A **sidebar** on the left lists every note as a timestamped entry, with a **New Note** button at the top.
 - Notes **save themselves**. There is no Save button and no "Do you want to save changes?" prompt.
@@ -15,7 +15,7 @@ The mockup of the main window is in [`mockup/main-window.html`](mockup/main-wind
 |---|---|
 | Title bar reads `Untitled - Notepad` | Title bar reads `<note title> - Notepad2` |
 | Menu bar: File, Edit, Format, View, Help, with underlined access keys (Alt+F, Alt+E, …) | Same five menus and access keys |
-| Plain text only, one font for the whole document | Same: no rich text, no Markdown rendering |
+| Plain text only, one font for the whole document | Editable Visual and Source modes for Markdown, with literal editing for legacy `.txt` notes |
 | Format → Word Wrap, Format → Font… | Same |
 | View → Status Bar shows `Ln 12, Col 34` | Same, plus the save state and the note's last-edited time |
 | Edit → Time/Date (F5) inserts the current time | Same; it suits a timestamped notebook |
@@ -25,7 +25,7 @@ The mockup of the main window is in [`mockup/main-window.html`](mockup/main-wind
 
 - Blackbird's flat, dark surfaces replace the grey 3D bevels. The layout and the menus stay Notepad's; the paint is Blackbird's.
 - The sidebar sits between the window's left edge and the text area, with a draggable splitter.
-- File → Save and Save As become **Export…** (write the note to a `.txt` file somewhere else). Open… becomes **Import…** (copy a `.txt` file in as a new note).
+- File → Save and Save As become **Export…**. Markdown notes export their source and managed images, with a separate plain-text export. **Import…** accepts `.md`, `.markdown`, and `.txt`.
 
 ### Blackbird tokens
 
@@ -59,6 +59,22 @@ Fonts: **Inter** everywhere, the chrome at 12–12.5px and the editor at 14px wi
 - **GPUI's font-kit backend only uses a variable font's default instance** (found in M0: every weight rendered as Regular). So the app bundles static `Inter-Regular.ttf`, `Inter-Medium.ttf` and `Inter-SemiBold.ttf`, cut from the variable font at text optical size (`opsz` 14) by `tools/instance_inter.py` and named as one family, `Inter`. `cargo run --example font_probe` shows all three weights. Medium is used for the New Note button and the sidebar's day headings.
 
 Generate `src/theme/tokens.rs` from `design/tokens.json` with a `build.rs` (or a small script and a test that fails when the generated file is stale), so colors never get hand-copied.
+
+### Themes
+
+File → Settings… (Ctrl+,) opens a Settings dialog. Its Theme group shows each theme as a card with a small preview window; clicking a card (or pressing Up or Down) applies the theme at once and saves it to `settings.json`. The dialog also holds Word Wrap, the editor font (with a Font… button), and the sidebar and status bar toggles.
+
+| Theme | Source | Look |
+|---|---|---|
+| Blackbird (default) | `design/tokens.json` | Graphite and indigo, Inter, the editor at 14px |
+| mkit Light | `mkit_core::theme::LIGHT` | mkit's light palette, accent, radii and type sizes |
+| mkit Dark | `mkit_core::theme::DARK` | mkit's dark palette |
+| Classic | `Theme::classic()` | Windows 98: `#c0c0c0` 3D face, navy gradient captions, square corners, white sunken editor, Liberation Sans for the chrome and Liberation Mono 13px in the editor |
+
+- `src/theme.rs` holds one `Theme` struct (colours, fonts and sizes) that every view reads through `cx.theme()`; it is a GPUI global, set by `theme::set_theme`. That also installs mkit's own theme global, so mkit components would match.
+- Classic paints its 3D edges with `Theme::bevel` (raised, sunken, window, pressed and thin variants, drawn as 1px lines inside the element) instead of borders and shadows. Selected text is white on navy.
+- The editor font follows the theme until Format → Font… picks one; Font… has a Use Theme Font button to go back.
+- If a theme's font is not installed (Liberation on a system without it), the theme falls back to the bundled Inter.
 
 ## 2. Window layout
 
@@ -94,13 +110,13 @@ Generate `src/theme/tokens.rs` from `design/tokens.json` with a `build.rs` (or a
 - The timestamp shown is the creation time: `09:41` for today, `Thu 3 Dec, 21:02` for older notes. Hovering shows created and last-edited times in full.
 - Click to open; Up/Down move through the list when the sidebar has focus; Ctrl+Tab / Ctrl+Shift+Tab move to the next or previous note from anywhere.
 - Right-click an entry: Rename (edits the first line), Export…, Delete. Delete moves the note to `trash/` and can be undone from Edit → Undo Delete (for notes deleted since the app started); nothing is ever removed outright from the UI, and `trash/` keeps every deleted note for recovery by hand. Right-clicking the editor gives Notepad's Undo, Cut, Copy, Paste, Delete and Select All.
-- View → Sidebar (Ctrl+B) hides it, giving the plain Notepad look.
+- View → Sidebar (Ctrl+Shift+B) hides it. Ctrl+B applies bold in Markdown notes.
 - A note that is still empty when you leave it is discarded, so pressing New Note by accident leaves no litter.
 
 ### Editor
 
-- Plain-text editing with selection, clipboard, undo/redo, IME input, and Ctrl+Backspace word delete.
-- Format → Word Wrap (on by default; Notepad had it off, but it suits notes better).
+- Native Visual editing and a Markdown toolbar, with Source mode on the same buffer. Selection, clipboard, undo/redo, and IME use the same editor in both modes. Legacy notes remain plain text and can be converted to a Markdown copy.
+- Format → Word Wrap applies to Source and literal notes. Visual prose wraps automatically.
 - Edit → Find (Ctrl+F), Find Next (F3), Replace (Ctrl+H), Go To line (Ctrl+G), Select All (Ctrl+A), Time/Date (F5).
 - View → Zoom in/out/reset (Ctrl+= / Ctrl+- / Ctrl+0), shown as the percentage in the status bar, like Windows 10 Notepad.
 - The window title follows the note's title as you type.
@@ -109,7 +125,7 @@ Generate `src/theme/tokens.rs` from `design/tokens.json` with a `build.rs` (or a
 
 - Every edit marks the note dirty and restarts a **750 ms debounce** timer. When it fires, the note is written to disk on a background task.
 - Saves also happen immediately when you switch notes, when the window loses focus, and when the app quits (the quit waits for the write to finish).
-- Writes are atomic: write `<id>.txt.tmp`, fsync, rename over `<id>.txt`. A crash mid-save never leaves a half-written note.
+- Each write uses a temporary file beside its `.md` or `.txt` target, fsync, and rename. A crash mid-save never leaves a half-written note.
 - The status bar shows the state: `Saving…`, `Saved · edited 09:42`, or `Couldn't save: <reason>` in `status/error`. On failure, keep the text in memory, retry with backoff (1 s, 2 s, 5 s, then every 30 s), and keep trying on the next edit.
 - If a save is still running when the next debounce fires, queue one more save rather than starting a second writer.
 
@@ -119,8 +135,8 @@ Generate `src/theme/tokens.rs` from `design/tokens.json` with a `build.rs` (or a
 |---|---|
 | File | New Note (Ctrl+N), Import… (Ctrl+O), Export… (Ctrl+Shift+S), Rename… (F2), Delete Note, Exit (Ctrl+Q) |
 | Edit | Undo (Ctrl+Z), Redo (Ctrl+Y), Cut, Copy, Paste, Delete, Find…, Find Next, Replace…, Go To…, Select All, Time/Date (F5), Undo Delete |
-| Format | Word Wrap, Font… |
-| View | Sidebar (Ctrl+B), Status Bar, Zoom ▸ |
+| Format | Word Wrap, Font…, Markdown Toolbar (F6), mode and formatting shortcuts, or Convert to Markdown Copy… |
+| View | Sidebar (Ctrl+Shift+B), Status Bar, Zoom ▸ |
 | Help | About Notepad2 |
 
 Menus open on click or Alt+letter (F10 opens File), switch on hover while one is open, close on Esc or a click elsewhere, and move with the arrow keys; a letter runs the item with that access key. Access keys are always underlined, as in Windows 98. Unavailable items are greyed out (Cut with no selection, Undo with nothing to undo).
@@ -132,15 +148,17 @@ Notes live in the XDG data directory, found with the `directories` crate:
 ```
 ~/.local/share/notepad2/
   notes/
-    01JEX3…QZ.txt        one plain UTF-8 file per note, readable without the app
+    <id>.md              new Markdown notes, readable without the app
+    <id>.txt             legacy notes and plain-text imports
+  assets/<id>/           managed note images referenced by relative paths
   index.json             metadata for every note
-  trash/                 deleted notes (<id>.txt) and their timestamps (<id>.json)
+  trash/                 deleted notes (<id>.md or <id>.txt) and their metadata (<id>.json)
   settings.json          font, zoom, word wrap, sidebar width and visibility, window size
 ```
 
 `index.json` holds `{ "version": 1, "notes": [{ "id", "created", "updated" }] }`. Note IDs are ULIDs, so the file names sort by creation time. Timestamps are stored in UTC (RFC 3339) and shown in local time, using `jiff`.
 
-The note's text file is the source of truth for its content; the index is the source of truth for timestamps. On start, reconcile the two: a `.txt` file with no index entry is added using the file's modified time; an index entry with no file is dropped. That keeps the app working when someone edits or drops files into `notes/` by hand.
+The note file is the source of truth for its content and the index holds timestamps. On start, reconcile both `.md` and `.txt` files with the index. Notes with the same ID in both formats are shown read-only with a recovery message. No existing `.txt` is automatically rewritten as Markdown.
 
 Plain files rather than SQLite: they stay readable and greppable, sync with any file-sync tool, and the app never holds more than a few hundred notes. Revisit if search across notes becomes a feature.
 
@@ -180,7 +198,7 @@ Pin the same GPUI build Blackbird uses so code and fixes carry across:
 ```toml
 gpui = { package = "gpui-pre", version = "=0.3.5" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.5", features = ["wayland", "x11", "font-kit"] }
-mkit = { git = "https://github.com/s4njee/mkit", rev = "7d4511a3ae6948ce02e08ed507cc84eab6f2b1ad", default-features = false }
+mkit-core = { git = "https://github.com/s4njee/mkit", rev = "7d4511a3ae6948ce02e08ed507cc84eab6f2b1ad" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jiff = "0.2"
@@ -191,6 +209,8 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
 
+mkit-core pins `serde_json =1.0.151` and `objc2 =0.6.4`, so `Cargo.lock` holds those versions. mkit-core supplies the mkit themes' tokens.
+
 ### The editor
 
 GPUI has no ready-made multi-line editor outside Zed's (far too heavy). mkit's `text-area` registry component handles GPUI's `EntityInputHandler` (IME) and UTF-16 bookkeeping, but it is a form field: it only handles Left/Right and the clipboard keys, with no Enter, Backspace, Up/Down or Home/End. So `src/editor.rs` is written from scratch on the same model, as a custom GPUI `Element`:
@@ -200,7 +220,7 @@ GPUI has no ready-made multi-line editor outside Zed's (far too heavy). mkit's `
 - Keys: Enter, Tab, Backspace/Delete (by grapheme), Ctrl+Backspace/Delete (by word), arrows with Up/Down by visual row keeping the column, Home/End, Ctrl+Home/End, Page Up/Down, Shift variants of all of these, Ctrl+A/Z/Y/C/X/V and the Insert-key clipboard shortcuts. Mouse: click, Shift+click, drag, double-click word, triple-click line. Blinking caret.
 - Undo is word by word (a space or newline ends a typing run). Each note keeps its own caret, scroll position and undo history while the app runs (`DocState`).
 
-Still to do in the editor: word wrap off (horizontal scrolling), find/replace highlighting, Go To line. mkit is not a dependency yet; add it when a component (menus, dialogs) is worth reusing.
+mkit's components are not used yet; only mkit-core's theme tokens are.
 
 A `String` buffer is fine for notes. If very large files ever matter, swap the buffer for `ropey` behind the same API.
 
@@ -229,6 +249,7 @@ Each milestone ends with the app building, `cargo clippy -- -D warnings` clean, 
 | M4 | Notepad chrome | Custom title bar, menu bar with access keys and keyboard navigation, all menu items wired to actions | Done (`title_bar.rs`, `menu_bar.rs`, `about.rs`). Items for M6 features are greyed out until built |
 | M5 | Notepad features | Find, Replace, Go To, Time/Date, Word Wrap, Font…, Zoom, View → Sidebar / Status Bar, settings persisted | Done (`find.rs`, `goto.rs`, `font_dialog.rs`, `dialog.rs`, `settings.rs`). Settings live in `settings.json` beside the notes, including the window's size, position and maximized state |
 | M6 | Polish | Delete to trash with undo, Import/Export, context menu, sidebar resize, `.LOG` easter egg, `.desktop` file and icon | Done (`notes.rs`, context menus in `menu_bar.rs`, `data/`, `tools/install.sh`). Import and Export use the desktop portal's file dialog |
+| M7 | Themes | Settings dialog (Ctrl+,) choosing Blackbird, mkit Light, mkit Dark or Classic; every view themed; choice saved | Done (`theme.rs`, `settings_dialog.rs`). Checked in each theme by driving the app |
 
 Run it with `cargo run`. `NOTEPAD2_DATA=/some/dir` points it at another notes folder (handy for testing), and `NOTEPAD2_LOG=info` turns on logging.
 
@@ -246,6 +267,6 @@ Run it with `cargo run`. `NOTEPAD2_DATA=/some/dir` points it at another notes fo
 ## 8. Open questions
 
 1. **Sort order.** The plan sorts by creation time so entries don't jump while you type. If you'd rather recently edited notes rise to the top, the sidebar would show the last-edited time instead.
-2. **Light theme.** Blackbird's desktop palette is dark only. Is dark-only fine, or should View offer a light Windows-98-grey variant later?
+2. **Light theme.** Settled: mkit Light and Classic are light themes, chosen in Settings.
 3. **Search across notes.** Not planned. A filter box at the top of the sidebar is the natural place if it's wanted.
 4. **Title bar.** The plan draws its own title bar. The alternative is the system one, which is simpler but won't look like Notepad.

@@ -20,7 +20,9 @@ use gpui::{
 use crate::{
     app::*,
     editor,
-    theme::{c, colors, values},
+    markdown::{Block, Mark, Mode},
+    markdown_toolbar::{Command, FocusToolbar, MarkdownCommand},
+    theme::{ActiveTheme, Bevel},
 };
 
 actions!(menu, [MenuUp, MenuDown, MenuLeft, MenuRight, MenuConfirm, MenuCancel]);
@@ -30,7 +32,6 @@ actions!(
 );
 
 pub const KEY_CONTEXT: &str = "MenuBar";
-const BAR_HEIGHT: Pixels = px(26.);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some(KEY_CONTEXT);
@@ -169,6 +170,24 @@ impl Notepad {
         let sel = ed.has_selection();
         let has_text = !ed.text().trim().is_empty();
         let can_find = !self.find.query.read(cx).text().is_empty();
+        let md = ed.mode().is_some();
+        let writable = !ed.read_only();
+        let format = |label, shortcut, cmd| item(label, shortcut, MarkdownCommand(cmd), self.markdown_command_enabled(cmd, cx));
+        let mut format_entries = vec![check("&Word Wrap", None, ToggleWordWrap, self.settings.word_wrap, ed.mode() != Some(Mode::Visual)), item("&Font…", None, ChooseFont, true)];
+        if md {
+            format_entries.extend([Entry::Separator,
+                item("Markdown &Toolbar", Some("F6"), FocusToolbar, true),
+                check("&Visual", None, MarkdownCommand(Command::Mode(Mode::Visual)), ed.mode() == Some(Mode::Visual), !ed.is_large_markdown()),
+                check("S&ource", None, MarkdownCommand(Command::Mode(Mode::Source)), ed.mode() == Some(Mode::Source), true),
+                check("&Bold", Some("Ctrl+B"), editor::ToggleBold, ed.mark_active(Mark::Bold), writable),
+                check("&Italic", Some("Ctrl+I"), editor::ToggleItalic, ed.mark_active(Mark::Italic), writable),
+                format("&Heading 1", None, Command::Block(Block::Heading(1))),
+                format("&List", None, Command::Block(Block::Bullet)),
+                format("Insert Lin&k…", None, Command::Link),
+                format("Insert I&mage…", None, Command::Image),
+                format("Insert T&able…", None, Command::Table),
+            ]);
+        } else { format_entries.push(format("&Convert to Markdown Copy…", None, Command::Convert)); }
         vec![
             Menu {
                 title: "&File",
@@ -176,10 +195,14 @@ impl Notepad {
                     item("&New Note", Some("Ctrl+N"), NewNote, true),
                     Entry::Separator,
                     item("&Import…", Some("Ctrl+O"), ImportNote, true),
+                    item("Import with I&mages…", None, ImportWithImages, true),
                     item("&Export…", Some("Ctrl+Shift+S"), ExportNote, has_text),
+                    item("Export &Plain Text…", None, ExportPlainText, md && has_text),
                     Entry::Separator,
-                    item("&Rename…", Some("F2"), RenameNote, true),
-                    item("&Delete Note", None, DeleteNote, has_text),
+                    item("&Rename…", Some("F2"), RenameNote, writable),
+                    item("&Delete Note", None, DeleteNote, has_text && writable),
+                    Entry::Separator,
+                    item("&Settings…", Some("Ctrl+,"), OpenSettings, true),
                     Entry::Separator,
                     item("E&xit", Some("Ctrl+Q"), Quit, true),
                 ],
@@ -190,10 +213,12 @@ impl Notepad {
                     item("&Undo", Some("Ctrl+Z"), editor::Undo, ed.can_undo()),
                     item("&Redo", Some("Ctrl+Y"), editor::Redo, ed.can_redo()),
                     Entry::Separator,
-                    item("Cu&t", Some("Ctrl+X"), editor::Cut, sel),
+                    item("Cu&t", Some("Ctrl+X"), editor::Cut, sel && writable),
                     item("&Copy", Some("Ctrl+C"), editor::Copy, sel),
-                    item("&Paste", Some("Ctrl+V"), editor::Paste, true),
-                    item("De&lete", Some("Del"), editor::Delete, sel),
+                    item("&Paste", Some("Ctrl+V"), editor::Paste, writable),
+                    item("Copy &Markdown", Some("Ctrl+Shift+C"), editor::CopyMarkdown, md && sel),
+                    item("Paste Mar&kdown", Some("Ctrl+Shift+V"), editor::PasteMarkdown, md && writable),
+                    item("De&lete", Some("Del"), editor::Delete, sel && writable),
                     Entry::Separator,
                     item("&Find…", Some("Ctrl+F"), Find, true),
                     item("Find &Next", Some("F3"), FindNext, can_find),
@@ -209,15 +234,12 @@ impl Notepad {
             },
             Menu {
                 title: "F&ormat",
-                entries: vec![
-                    check("&Word Wrap", None, ToggleWordWrap, self.settings.word_wrap, true),
-                    item("&Font…", None, ChooseFont, true),
-                ],
+                entries: format_entries,
             },
             Menu {
                 title: "&View",
                 entries: vec![
-                    check("&Sidebar", Some("Ctrl+B"), ToggleSidebar, self.settings.sidebar_visible, true),
+                    check("&Sidebar", Some("Ctrl+Shift+B"), ToggleSidebar, self.settings.sidebar_visible, true),
                     check("Status &Bar", None, ToggleStatusBar, self.settings.status_bar_visible, true),
                     Entry::Separator,
                     item("Zoom &In", Some("Ctrl+="), ZoomIn, self.settings.zoom < crate::settings::ZOOM_MAX),
@@ -422,6 +444,7 @@ impl Notepad {
     // --- Rendering -----------------------------------------------------------------------
 
     pub(crate) fn render_menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = *cx.theme();
         let menus = self.menus(cx);
         let open = self.menu.open;
         let entity = cx.entity();
@@ -433,17 +456,24 @@ impl Notepad {
                 .relative()
                 .h_full()
                 .py(px(2.))
-                .child(
-                    div()
+                .child({
+                    let title = div()
+                        .relative()
                         .h_full()
-                        .px(px(8.))
+                        .px(px(if t.classic { 6. } else { 8. }))
                         .flex()
                         .items_center()
-                        .rounded(px(values::RADIUS_CONTROL))
-                        .when(is_open, |d| d.bg(c(colors::BG_CONTROL_ACTIVE)).text_color(c(colors::TEXT_PRIMARY)))
-                        .hover(|d| d.bg(c(colors::BG_CONTROL_ACTIVE)).text_color(c(colors::TEXT_PRIMARY)))
-                        .child(label_text(menu.title)),
-                )
+                        .rounded(px(t.radius_control))
+                        .child(label_text(menu.title));
+                    if t.classic {
+                        // Windows 98: the open menu's title looks pressed in.
+                        if is_open { t.bevel(title, Bevel::Thin) } else { title }
+                    } else {
+                        title
+                            .when(is_open, |d| d.bg(t.control_hover).text_color(t.text_strong))
+                            .hover(|d| d.bg(t.control_hover).text_color(t.text_strong))
+                    }
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |app, _, window, cx| {
@@ -476,16 +506,15 @@ impl Notepad {
             .on_action(cx.listener(Self::menu_cancel))
             .on_key_down(cx.listener(Self::menu_key))
             .relative()
-            .h(BAR_HEIGHT)
+            .h(px(t.height_menu_bar))
             .flex_shrink_0()
             .flex()
-            .gap(px(2.))
-            .px(px(4.))
-            .bg(c(colors::BG_DESKTOP_TOOLBAR))
-            .border_b_1()
-            .border_color(c(colors::BORDER_DEFAULT))
-            .text_size(px(values::TYPE_CONTROL))
-            .text_color(c(colors::TEXT_BODY))
+            .gap(px(if t.classic { 0. } else { 2. }))
+            .px(px(if t.classic { 2. } else { 4. }))
+            .bg(t.chrome_bg)
+            .when(!t.classic, |d| d.border_b_1().border_color(t.border))
+            .text_size(px(t.type_control))
+            .text_color(t.text)
             .child(
                 canvas(
                     move |bounds, _, cx| entity.update(cx, |app, _| app.menu.bar_bounds = bounds),
@@ -527,32 +556,42 @@ impl Notepad {
     /// A menu's panel of items. A click outside it (and outside the bar, whose titles
     /// handle their own clicks) closes it.
     fn render_panel(&self, menu_ix: usize, entries: &[Entry], cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let t = *cx.theme();
         let highlight = self.menu.highlight;
         let rows = entries.iter().enumerate().map(|(ix, entry)| match entry {
+            // Classic separators are etched: a grey line over a white one.
+            Entry::Separator if t.classic => div()
+                .my(px(3.))
+                .mx(px(1.))
+                .child(div().h(px(1.)).bg(t.divider))
+                .child(div().h(px(1.)).bg(gpui::white()))
+                .into_any_element(),
             Entry::Separator => div()
                 .my(px(4.))
                 .mx(px(2.))
                 .h(px(1.))
-                .bg(c(colors::BORDER_MENU_DIVIDER))
+                .bg(t.divider)
                 .into_any_element(),
             Entry::Item(item) => {
                 let lit = highlight == Some(ix) && item.enabled;
-                let text = c(if !item.enabled {
-                    colors::STATE_DISABLED
+                let text = if !item.enabled {
+                    t.text_disabled
+                } else if lit && t.classic {
+                    t.selected_text
                 } else if lit {
-                    colors::TEXT_PRIMARY
+                    t.text_strong
                 } else {
-                    colors::TEXT_BODY
-                });
+                    t.text
+                };
                 div()
                     .id(("menu-item", ix))
-                    .h(px(values::HEIGHT_MENU_ITEM))
+                    .h(px(t.height_menu_item))
                     .pr(px(10.))
                     .flex()
                     .items_center()
-                    .rounded(px(values::RADIUS_CONTROL))
+                    .rounded(px(t.radius_control))
                     .text_color(text)
-                    .when(lit, |d| d.bg(c(colors::INDIGO_SIDEBAR_ACTIVE)))
+                    .when(lit, |d| d.bg(t.selected_bg))
                     .on_mouse_move(cx.listener(move |app, _, _, cx| {
                         if app.menu.highlight != Some(ix) {
                             app.menu.highlight = Some(ix);
@@ -572,8 +611,13 @@ impl Notepad {
                         d.child(
                             div()
                                 .pl(px(24.))
-                                .text_size(px(values::TYPE_META))
-                                .text_color(c(if item.enabled { colors::TEXT_FAINTER } else { colors::STATE_DISABLED }))
+                                .text_size(px(t.type_meta))
+                                .text_color(match (item.enabled, lit && t.classic) {
+                                    (false, _) => t.text_disabled,
+                                    (true, true) => t.selected_text,
+                                    (true, false) if t.classic => t.text,
+                                    (true, false) => t.text_fainter,
+                                })
                                 .child(shortcut),
                         )
                     })
@@ -581,25 +625,27 @@ impl Notepad {
             }
         });
 
-        div()
+        let panel = div()
             .id(("menu-panel", menu_ix))
+            .relative()
             .occlude()
             .min_w(px(if menu_ix == CONTEXT_MENU { 200. } else { 220. }))
-            .p(px(4.))
-            .bg(c(colors::BG_ELEVATED))
-            .border_1()
-            .border_color(c(colors::BORDER_MENU_DIVIDER))
-            .rounded(px(values::RADIUS_CARD))
-            .shadow(vec![gpui::BoxShadow::new(px(0.), px(10.), crate::theme::ca(0x000000, 0.5)).blur_radius(px(24.))])
-            .text_size(px(values::TYPE_CONTROL))
-            .text_color(c(colors::TEXT_BODY))
+            .p(px(if t.classic { 3. } else { 4. }))
+            .bg(t.panel_bg)
+            .when(!t.classic, |d| d.border_1().border_color(t.divider))
+            .rounded(px(t.radius_card))
+            .shadow(t.drop_shadow(10., 24.))
+            .font_family(t.ui_font)
+            .text_size(px(t.type_control))
+            .text_color(t.text)
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
                 if !app.menu.bar_bounds.contains(&event.position) {
                     app.close_menu(window, cx);
                 }
             }))
-            .children(rows)
+            .children(rows);
+        t.bevel(panel, Bevel::Raised)
     }
 }
 

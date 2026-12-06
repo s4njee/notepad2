@@ -1,6 +1,6 @@
 [package]
 name = "notepad2"
-description = "A Notepad-style note-taking app with a timestamped sidebar and autosave (GPUI, Blackbird design system)"
+description = "A Notepad-style note-taking app with a timestamped sidebar and autosave (GPUI; Blackbird, mkit and classic themes)"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
@@ -11,6 +11,8 @@ license = "MIT"
 # Pinned to the GPUI build Blackbird uses, so fixes carry across.
 gpui = { package = "gpui-pre", version = "=0.3.5" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.5", features = ["wayland", "x11", "font-kit"] }
+# mkit's design tokens (the "mkit Light" and "mkit Dark" themes), at the rev Blackbird pins.
+mkit-core = { git = "https://github.com/s4njee/mkit", rev = "7d4511a3ae6948ce02e08ed507cc84eab6f2b1ad" }
 anyhow = "1"
 async-channel = "2"
 dirs = "7"
@@ -21,6 +23,11 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-segmentation = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+smallvec = "1"
+unicode-width = "0.2"
+memchr = "2"
 
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.5", features = ["test-support"] }

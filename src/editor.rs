@@ -6,20 +6,20 @@
 //! Page Up/Down). Selection and marked ranges are UTF-8 byte offsets internally; the
 //! platform-facing handler converts UTF-16 ranges at its boundary.
 
-use std::{ops::Range, rc::Rc, time::Duration};
+use std::{collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, Hitbox, Hsla, HitboxBehavior, InspectorElementId, IntoElement, KeyBinding,
+    FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, HitboxBehavior, InspectorElementId, IntoElement, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, Render, ScrollWheelEvent, SharedString, Size, Style, Task, TextAlign, TextRun,
+    Point, Render, ScrollWheelEvent, SharedString, Size, StrikethroughStyle, Style, Task, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*,
     px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::theme::{self, c, colors, values};
+use crate::{markdown::{self, Edit, Mark, Mode, Projection}, theme::{self, ActiveTheme}};
 
 actions!(
     editor,
@@ -62,6 +62,10 @@ actions!(
         Copy,
         Cut,
         Paste,
+        CopyMarkdown,
+        PasteMarkdown,
+        ToggleBold,
+        ToggleItalic,
     ]
 );
 
@@ -113,6 +117,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-delete", Cut, ctx),
         KeyBinding::new("ctrl-v", Paste, ctx),
         KeyBinding::new("shift-insert", Paste, ctx),
+        KeyBinding::new("ctrl-b", ToggleBold, Some("MarkdownEditor")),
+        KeyBinding::new("ctrl-i", ToggleItalic, Some("MarkdownEditor")),
+        KeyBinding::new("ctrl-shift-c", CopyMarkdown, Some("MarkdownEditor")),
+        KeyBinding::new("ctrl-shift-v", PasteMarkdown, Some("MarkdownEditor")),
     ]
 }
 
@@ -189,9 +197,17 @@ pub struct Editor {
     font_family: SharedString,
     font_size: Pixels,
     padding: Point<Pixels>,
-    background: Hsla,
     /// Ranges painted behind the text (search matches).
     highlights: Vec<Range<usize>>,
+    markdown: Option<Mode>,
+    projection: Option<Rc<Projection>>,
+    pending: Vec<Mark>,
+    pending_off: Option<Mark>,
+    read_only: bool,
+    attach_root: Option<std::path::PathBuf>,
+    images: HashMap<String, Option<Arc<gpui::RenderImage>>>,
+    scroll_anchor: Option<usize>,
+    large_rows: Option<Rc<Vec<Range<usize>>>>,
 }
 
 impl Editor {
@@ -212,10 +228,18 @@ impl Editor {
             single_line: false,
             wrap: true,
             font_family: theme::SANS.into(),
-            font_size: px(theme::EDITOR_TEXT),
+            font_size: px(14.),
             padding: point(px(18.), px(14.)),
-            background: c(colors::BG_APP),
             highlights: Vec::new(),
+            markdown: None,
+            projection: None,
+            pending: Vec::new(),
+            pending_off: None,
+            read_only: false,
+            attach_root: None,
+            images: HashMap::new(),
+            scroll_anchor: None,
+            large_rows: None,
         }
     }
 
@@ -225,9 +249,7 @@ impl Editor {
             single_line: true,
             wrap: false,
             placeholder: placeholder.into(),
-            font_size: px(values::TYPE_CONTROL),
             padding: point(px(8.), px(0.)),
-            background: c(colors::BG_CONTROL),
             ..Editor::new(cx)
         }
     }
@@ -254,6 +276,147 @@ impl Editor {
             cx.notify();
         }
     }
+
+    pub(crate) fn configure_note(&mut self, mode: Option<Mode>, read_only: bool, attachments: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.read_only = read_only;
+        if self.attach_root != attachments {
+            self.images.clear();
+            self.attach_root = attachments;
+        }
+        self.set_mode(mode, cx);
+        self.refresh_projection();
+        self.refresh_images(cx);
+    }
+
+    pub(crate) fn mode(&self) -> Option<Mode> {
+        self.markdown.map(|mode| if self.doc.text.len() > markdown::VISUAL_LIMIT { Mode::Source } else { mode })
+    }
+
+    pub(crate) fn is_large_markdown(&self) -> bool {
+        self.markdown.is_some() && self.doc.text.len() > markdown::VISUAL_LIMIT
+    }
+
+    pub(crate) fn read_only(&self) -> bool { self.read_only }
+
+    pub(crate) fn set_mode(&mut self, mode: Option<Mode>, cx: &mut Context<Self>) {
+        if self.markdown == mode { return; }
+        self.finish_composition(cx);
+        self.scroll_anchor = self.layout.as_ref().map(|l| l.byte_for(point(px(0.), self.doc.scroll_y)));
+        self.layout = None;
+        self.markdown = mode;
+        self.pending.clear();
+        self.pending_off = None;
+        self.coalesce = false;
+        self.refresh_projection();
+        self.refresh_images(cx);
+        cx.notify();
+    }
+
+    fn refresh_projection(&mut self) {
+        self.projection = (self.markdown.is_some() && self.doc.text.len() <= markdown::VISUAL_LIMIT)
+            .then(|| Rc::new(Projection::parse(&self.doc.text, self.marked.clone())));
+        self.large_rows = (self.doc.text.len() > markdown::VISUAL_LIMIT).then(|| {
+            let text = &self.doc.text;
+            let mut rows = Vec::new();
+            for mut line in markdown::hard_lines(text) {
+                while line.len() > 1024 {
+                    let split = text.floor_char_boundary(line.start + 1024);
+                    rows.push(line.start..split);
+                    line.start = split;
+                }
+                rows.push(line);
+            }
+            Rc::new(rows)
+        });
+    }
+
+    pub(crate) fn reload_images(&mut self, cx: &mut Context<Self>) {
+        self.images.retain(|_, image| image.is_some());
+        self.refresh_images(cx);
+    }
+
+    fn refresh_images(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.attach_root.clone() else { return; };
+        let Some(project) = self.visual() else { return; };
+        let paths: Vec<_> = project.targets.iter().filter(|t| t.image && crate::markdown_assets::relative(&t.destination).is_some())
+            .take(24).map(|t| t.destination.clone()).collect();
+        self.images.retain(|name, _| paths.contains(name));
+        for name in paths {
+            if self.images.contains_key(&name) { continue; }
+            self.images.insert(name.clone(), None);
+            let root = root.clone();
+            cx.spawn(async move |this, cx| {
+                let (asset_root, path) = (root.clone(), name.clone());
+                let result = cx.background_spawn(async move { crate::markdown_assets::load(&asset_root, &path).ok() }).await;
+                let _ = this.update(cx, |e, cx| {
+                    if e.attach_root.as_ref() == Some(&root) && let Some(image) = e.images.get_mut(&name) { *image = result; cx.notify(); }
+                });
+            }).detach();
+        }
+    }
+
+    pub(crate) fn projection(&self) -> Option<&Projection> { self.projection.as_deref() }
+
+    fn visual(&self) -> Option<&Projection> {
+        if self.mode() == Some(Mode::Visual) { self.projection() } else { None }
+    }
+
+    pub(crate) fn selected_plain(&self) -> String {
+        let r = self.selection();
+        self.visual().map_or_else(|| self.selected_text().to_owned(), |p| p.display[p.view_at(r.start)..p.view_at(r.end)].to_owned())
+    }
+
+    pub(crate) fn apply_edit(&mut self, edit: Edit, cx: &mut Context<Self>) {
+        if self.read_only || self.doc.text.get(edit.range.clone()).is_none_or(|old| old == edit.text) { return; }
+        self.finish_composition(cx);
+        self.push_undo();
+        self.doc.text.replace_range(edit.range, &edit.text);
+        let start = self.doc.text.floor_char_boundary(edit.selection.start.min(self.doc.text.len()));
+        let end = self.doc.text.floor_char_boundary(edit.selection.end.min(self.doc.text.len()));
+        self.doc.selection = start.min(end)..end;
+        self.doc.reversed = false;
+        self.pending.clear();
+        self.pending_off = None;
+        self.coalesce = false;
+        self.after_edit(cx);
+    }
+
+    pub(crate) fn mark_active(&self, mark: Mark) -> bool {
+        self.pending_off != Some(mark) && (self.pending.contains(&mark) || self.projection().and_then(|p| p.mark_covering(mark, &self.selection())).is_some())
+    }
+
+    pub(crate) fn mark_mixed(&self, mark: Mark) -> bool {
+        let sel = self.selection();
+        !sel.is_empty() && !self.mark_active(mark) && self.projection().is_some_and(|p| p.marks.iter().any(|(m, _, content)|
+            *m == mark && content.start < sel.end && sel.start < content.end))
+    }
+
+    pub(crate) fn format_mark(&mut self, mark: Mark, cx: &mut Context<Self>) {
+        if self.read_only || self.markdown.is_none() || self.is_large_markdown() { return; }
+        self.finish_composition(cx);
+        let sel = self.selection();
+        if sel.is_empty() {
+            if self.pending_off == Some(mark) {
+                self.pending_off = None;
+            } else if self.projection().and_then(|p| p.mark_covering(mark, &sel)).is_some() {
+                self.pending.retain(|m| *m != mark);
+                self.pending_off = Some(mark);
+            } else if self.pending.contains(&mark) {
+                self.pending.retain(|m| *m != mark);
+            } else {
+                self.pending.push(mark);
+            }
+            cx.emit(EditorEvent::CursorMoved);
+            cx.notify();
+            return;
+        }
+        if let Some(edit) = self.projection().and_then(|p| markdown::inline(self.text(), p, mark, sel.clone())) {
+            self.apply_edit(edit, cx);
+        }
+    }
+
+    fn toggle_bold(&mut self, _: &ToggleBold, _: &mut Window, cx: &mut Context<Self>) { self.format_mark(Mark::Bold, cx); }
+    fn toggle_italic(&mut self, _: &ToggleItalic, _: &mut Window, cx: &mut Context<Self>) { self.format_mark(Mark::Italic, cx); }
 
     pub fn selection(&self) -> Range<usize> {
         self.doc.selection.clone()
@@ -299,19 +462,12 @@ impl Editor {
     }
 
     pub fn line_count(&self) -> usize {
-        self.doc.text.matches('\n').count() + 1
+        markdown::hard_lines(self.text()).count()
     }
 
     /// Put the caret at the start of 1-based `line`. Returns false if there is no such line.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
-        if line == 0 || line > self.line_count() {
-            return false;
-        }
-        let start = if line == 1 {
-            0
-        } else {
-            self.doc.text.match_indices('\n').nth(line - 2).map_or(0, |(i, _)| i + 1)
-        };
+        let Some(start) = line.checked_sub(1).and_then(|i| markdown::hard_lines(self.text()).nth(i)).map(|r| r.start) else { return false; };
         self.goal_x = None;
         self.move_to(start, cx);
         true
@@ -329,7 +485,11 @@ impl Editor {
         self.goal_x = None;
         self.drag = None;
         self.layout = None;
-        self.autoscroll = true;
+        self.scroll_anchor = None;
+        self.pending.clear();
+        self.pending_off = None;
+        self.refresh_projection();
+        self.autoscroll = false;
         cx.emit(EditorEvent::CursorMoved);
         cx.notify();
         old
@@ -342,7 +502,7 @@ impl Editor {
 
     /// Insert text at the caret, replacing the selection (Edit → Time/Date uses this).
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.replace(self.doc.selection.clone(), text, false, cx);
+        self.input(self.doc.selection.clone(), text, false, cx);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -359,10 +519,16 @@ impl Editor {
 
     /// 1-based line and column of the caret, counted in logical lines and characters.
     pub fn line_col(&self) -> (usize, usize) {
-        let before = &self.doc.text[..self.cursor()];
-        let line = before.matches('\n').count() + 1;
-        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-        (line, before[line_start..].chars().count() + 1)
+        let cursor = self.cursor();
+        let mut rows = markdown::hard_lines(self.text());
+        let mut n = 1;
+        while let Some(row) = rows.next() {
+            if cursor <= row.end || self.text()[row.end..].starts_with("\r\n") && cursor == row.end + 1 {
+                return (n, self.text()[row.start..cursor.min(row.end)].chars().count() + 1);
+            }
+            n += 1;
+        }
+        (n, 1)
     }
 
     fn cursor(&self) -> usize {
@@ -383,12 +549,15 @@ impl Editor {
         if self.doc.undo.len() > UNDO_LIMIT {
             self.doc.undo.remove(0);
         }
+        while self.doc.undo.len() > 1 && self.doc.undo.iter().map(|s| s.text.len()).sum::<usize>() > 48 * 1024 * 1024 {
+            self.doc.undo.remove(0);
+        }
         self.doc.redo.clear();
     }
 
     /// Replace `range` with `text` and put the caret after it. `typing` coalesces undo steps.
     fn replace(&mut self, range: Range<usize>, text: &str, typing: bool, cx: &mut Context<Self>) {
-        if range.is_empty() && text.is_empty() {
+        if self.read_only || self.doc.text.get(range.clone()).is_none_or(|old| old == text) {
             return;
         }
         if !(typing && self.coalesce && range.is_empty()) {
@@ -405,12 +574,82 @@ impl Editor {
     }
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
+        self.refresh_projection();
+        if self.marked.is_none() { self.refresh_images(cx); }
         self.goal_x = None;
+        self.scroll_anchor = None;
         self.autoscroll = true;
         self.reset_blink(cx);
-        cx.emit(EditorEvent::Changed);
+        if self.marked.is_none() { cx.emit(EditorEvent::Changed); }
         cx.emit(EditorEvent::CursorMoved);
         cx.notify();
+    }
+
+    pub(crate) fn finish_composition(&mut self, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            self.refresh_projection();
+            cx.emit(EditorEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    fn input(&mut self, mut range: Range<usize>, text: &str, typing: bool, cx: &mut Context<Self>) {
+        if self.read_only { return; }
+        let mut text = text.to_owned();
+        if let Some(p) = self.visual() && !text.is_empty() {
+            if range.is_empty() {
+                let at = p.insertion_at(range.start);
+                range = at..at;
+            }
+            let line = markdown::hard_line(self.text(), range.start);
+            let before = &self.text()[line.start..range.start];
+            let in_code = self.projection().is_some_and(|p| p.segments.iter().any(|s| s.style.code && s.source.start <= range.start && range.start <= s.source.end));
+            if typing && text == " " && range.is_empty() {
+                let shortcut = match before {
+                    "\\-" | "\\+" | "\\*" | "\\>" => Some(before[1..].to_owned()),
+                    s if (1..=6).contains(&s.len().div_ceil(2)) && !s.is_empty() && s.strip_prefix("\\#").is_some() && s.replace("\\#", "").is_empty() => Some(s.replace('\\', "")),
+                    s if s.ends_with("\\.") && !s[..s.len()-2].is_empty() && s[..s.len()-2].bytes().all(|c| c.is_ascii_digit()) => Some(s.replace('\\', "")),
+                    _ => None,
+                };
+                if let Some(marker) = shortcut {
+                    self.replace(line.start..range.end, &format!("{marker} "), false, cx);
+                    return;
+                }
+            }
+            if !in_code || self.pending_off == Some(Mark::Code) { text = markdown::escape(&text); }
+            if self.pending_off.is_none() && range.is_empty() && text.chars().all(char::is_whitespace)
+                && let Some(p) = self.projection()
+            {
+                // A trailing blank would invalidate emphasis. Leave the mark before inserting it.
+                let after = p.marks.iter().filter(|(_, _, inner)| inner.end == range.start).map(|(_, full, _)| full.end).max();
+                if let Some(at) = after { range = at..at; }
+            }
+        }
+        if range.is_empty() && !text.is_empty() && let Some(mark) = self.pending_off
+            && let Some((_, full, inner)) = self.projection().and_then(|p| p.mark_covering(mark, &range))
+        {
+            let mut edit = markdown::split_mark(self.text(), full, inner, &range, &text);
+            edit.selection.start = edit.selection.end;
+            self.apply_edit(edit, cx);
+            return;
+        }
+        let new_marks: Vec<_> = self.pending.iter().filter(|&&m| self.projection().is_none_or(|p| p.mark_covering(m, &range).is_none())).copied().collect();
+        if !new_marks.is_empty() && !text.trim().is_empty() && !text.contains(['\n', '\r']) {
+            let mut open = String::new();
+            let mut close = String::new();
+            for mark in &new_marks {
+                open.push_str(mark.delimiter());
+                close.insert_str(0, mark.delimiter());
+            }
+            let caret = range.start + open.len() + text.len();
+            let pending = self.pending.clone();
+            self.apply_edit(Edit { range, text: format!("{open}{text}{close}"), selection: caret..caret }, cx);
+            self.pending = pending;
+        } else {
+            if !range.is_empty() && self.visual().is_some() {
+                self.replace_visual_selection(range, &text, cx);
+            } else { self.replace(range, &text, typing, cx); }
+        }
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -427,8 +666,11 @@ impl Editor {
     }
 
     fn after_move(&mut self, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.finish_composition(cx);
+        self.pending.clear();
+        self.pending_off = None;
         self.coalesce = false;
+        self.scroll_anchor = None;
         self.autoscroll = true;
         self.reset_blink(cx);
         cx.emit(EditorEvent::CursorMoved);
@@ -436,10 +678,12 @@ impl Editor {
     }
 
     fn prev_grapheme(&self, offset: usize) -> usize {
+        if let Some(p) = self.visual() { return p.grapheme(offset, false); }
         self.doc.text[..offset].grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
     }
 
     fn next_grapheme(&self, offset: usize) -> usize {
+        if let Some(p) = self.visual() { return p.grapheme(offset, true); }
         self.doc.text[offset..]
             .grapheme_indices(true)
             .nth(1)
@@ -447,47 +691,59 @@ impl Editor {
     }
 
     fn prev_word(&self, offset: usize) -> usize {
-        let before = &self.doc.text[..offset];
+        let visual = self.visual();
+        let before = visual.map_or(&self.doc.text[..offset], |p| &p.display[..p.view_at(offset)]);
         let mut start = 0;
         for (i, word) in before.split_word_bound_indices() {
             if !word.trim().is_empty() {
                 start = i;
             }
         }
-        start
+        visual.map_or(start, |p| p.source_at(start, true))
     }
 
     fn next_word(&self, offset: usize) -> usize {
-        let after = &self.doc.text[offset..];
+        let visual = self.visual();
+        let start = visual.map_or(offset, |p| p.view_at(offset));
+        let after = visual.map_or(&self.doc.text[offset..], |p| &p.display[start..]);
         for (i, word) in after.split_word_bound_indices() {
             if !word.trim().is_empty() {
-                return offset + i + word.len();
+                return visual.map_or(offset + i + word.len(), |p| p.source_at(start + i + word.len(), false));
             }
         }
         self.doc.text.len()
     }
 
     fn word_at(&self, offset: usize) -> Range<usize> {
-        for (i, word) in self.doc.text.split_word_bound_indices() {
-            if offset < i + word.len() || i + word.len() == self.doc.text.len() {
-                return i..i + word.len();
+        let visual = self.visual();
+        let text = visual.map_or(self.doc.text.as_str(), |p| p.display.as_str());
+        let at = visual.map_or(offset, |p| p.view_at(offset));
+        for (i, word) in text.split_word_bound_indices() {
+            if at < i + word.len() || i + word.len() == text.len() {
+                return visual.map_or(i..i + word.len(), |p| p.source_range(i..i + word.len()));
             }
         }
         offset..offset
     }
 
     fn line_range_at(&self, offset: usize) -> Range<usize> {
-        let start = self.doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
-        let end = self.doc.text[offset..].find('\n').map_or(self.doc.text.len(), |i| offset + i + 1);
-        start..end
+        let mut line = markdown::hard_line(self.text(), offset);
+        line.end += if self.text()[line.end..].starts_with("\r\n") { 2 } else if line.end < self.text().len() { 1 } else { 0 };
+        line
     }
 
     fn line_start(&self, offset: usize) -> usize {
-        self.doc.text[..offset].rfind('\n').map_or(0, |i| i + 1)
+        if let Some(p) = self.visual() {
+            return p.source_at(markdown::hard_line(&p.display, p.view_at(offset)).start, true);
+        }
+        markdown::hard_line(self.text(), offset).start
     }
 
     fn line_end(&self, offset: usize) -> usize {
-        self.doc.text[offset..].find('\n').map_or(self.doc.text.len(), |i| offset + i)
+        if let Some(p) = self.visual() {
+            return p.source_at(markdown::hard_line(&p.display, p.view_at(offset)).end, false);
+        }
+        markdown::hard_line(self.text(), offset).end
     }
 
     /// The offset `rows` visual rows above (negative) or below the caret, keeping `goal_x`.
@@ -498,7 +754,12 @@ impl Editor {
         };
         let pos = layout.point_for(cursor);
         let x = *self.goal_x.get_or_insert(pos.x);
-        let y = pos.y + layout.line_height * rows + layout.line_height / 2.;
+        let row = layout.row_height_at(cursor);
+        let y = if rows == 1. {
+            pos.y + row + px(1.)
+        } else if rows == -1. {
+            pos.y - px(1.)
+        } else { pos.y + layout.line_height * rows + row / 2. };
         if y < px(0.) {
             return 0;
         }
@@ -518,26 +779,40 @@ impl Editor {
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.doc.selection.clone();
+        if sel.is_empty() && let Some(p) = self.visual() {
+            let v = p.view_at(sel.start);
+            let from = p.display[..v].grapheme_indices(true).next_back().map_or(v, |(i, _)| i);
+            self.delete_visual(from..v, cx);
+            return;
+        }
+        if !sel.is_empty() && self.visual().is_some() { self.replace_visual_selection(sel, "", cx); return; }
         let range = if sel.is_empty() { self.prev_grapheme(sel.start)..sel.start } else { sel };
         self.replace(range, "", false, cx);
     }
 
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.doc.selection.clone();
+        if sel.is_empty() && let Some(p) = self.visual() {
+            let v = p.view_at(sel.start);
+            let to = p.display[v..].grapheme_indices(true).nth(1).map_or(p.display.len(), |(i, _)| v + i);
+            self.delete_visual(v..to, cx);
+            return;
+        }
+        if !sel.is_empty() && self.visual().is_some() { self.replace_visual_selection(sel, "", cx); return; }
         let range = if sel.is_empty() { sel.start..self.next_grapheme(sel.start) } else { sel };
-        self.replace(range, "", false, cx);
+        if self.visual().is_some() { self.replace_visual_selection(range, "", cx); } else { self.replace(range, "", false, cx); }
     }
 
     fn delete_word_left(&mut self, _: &DeleteWordLeft, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.doc.selection.clone();
         let range = if sel.is_empty() { self.prev_word(sel.start)..sel.start } else { sel };
-        self.replace(range, "", false, cx);
+        if self.visual().is_some() { self.replace_visual_selection(range, "", cx); } else { self.replace(range, "", false, cx); }
     }
 
     fn delete_word_right(&mut self, _: &DeleteWordRight, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.doc.selection.clone();
         let range = if sel.is_empty() { sel.start..self.next_word(sel.start) } else { sel };
-        self.replace(range, "", false, cx);
+        if self.visual().is_some() { self.replace_visual_selection(range, "", cx); } else { self.replace(range, "", false, cx); }
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
@@ -545,7 +820,23 @@ impl Editor {
             cx.emit(EditorEvent::Submit { reverse: false });
             return;
         }
-        self.replace(self.doc.selection.clone(), "\n", true, cx);
+        let sel = self.selection();
+        if let Some(p) = self.visual() {
+            let eol = markdown::hard_line(self.text(), sel.end).end;
+            let cursor = if p.view_at(eol) == p.view_at(sel.end) { eol } else { sel.end };
+            if sel.is_empty() && let Some(edit) = markdown::list_newline(self.text(), cursor) {
+                self.apply_edit(edit, cx);
+                return;
+            }
+            let nl = markdown::newline_for(self.text());
+            let in_code = p.segments.iter().any(|s| s.source.contains(&sel.end.saturating_sub(1)) && s.style.code && s.style.wide);
+            let text = if in_code { nl.to_owned() } else { nl.repeat(2) };
+            let range = if sel.is_empty() { cursor..cursor } else { sel };
+            self.replace(range, &text, false, cx);
+            return;
+        }
+        let nl = if self.markdown.is_some() { markdown::newline_for(self.text()) } else { "\n" };
+        self.replace(sel, nl, true, cx);
     }
 
     fn shift_newline(&mut self, _: &ShiftNewline, _: &mut Window, cx: &mut Context<Self>) {
@@ -553,11 +844,22 @@ impl Editor {
             cx.emit(EditorEvent::Submit { reverse: true });
             return;
         }
-        self.replace(self.doc.selection.clone(), "\n", true, cx);
+        let nl = if self.markdown.is_some() { markdown::newline_for(self.text()) } else { "\n" };
+        let text = if self.visual().is_some() { format!("  {nl}") } else { nl.into() };
+        self.replace(self.doc.selection.clone(), &text, true, cx);
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
         if self.single_line {
+            cx.emit(EditorEvent::TabOut { reverse: false });
+            return;
+        }
+        if self.visual().is_some() {
+            if self.table_next(false, cx) { return; }
+            if let Some(edit) = markdown::indent_list(self.text(), self.selection(), false) {
+                self.apply_edit(edit, cx);
+                return;
+            }
             cx.emit(EditorEvent::TabOut { reverse: false });
             return;
         }
@@ -567,6 +869,41 @@ impl Editor {
     fn back_tab(&mut self, _: &BackTab, _: &mut Window, cx: &mut Context<Self>) {
         if self.single_line {
             cx.emit(EditorEvent::TabOut { reverse: true });
+        } else if self.visual().is_some() {
+            if self.table_next(true, cx) { return; }
+            if let Some(edit) = markdown::indent_list(self.text(), self.selection(), true) {
+                self.apply_edit(edit, cx);
+                return;
+            }
+            cx.emit(EditorEvent::TabOut { reverse: true });
+        }
+    }
+
+    fn table_next(&mut self, reverse: bool, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.projection() else { return false; };
+        let cursor = self.cursor();
+        let Some(table) = p.tables.iter().find(|t| t.range.contains(&cursor)) else { return false; };
+        let mut cells = table.rows.iter().flatten();
+        let cell = if reverse { cells.rfind(|c| c.end < cursor || c.start < cursor && !c.contains(&cursor)) }
+            else { cells.find(|c| c.start > cursor) };
+        if let Some(cell) = cell {
+            let raw = &self.doc.text[cell.clone()];
+            let begin = cell.start + raw.len() - raw.trim_start().len();
+            self.select_range(begin..begin, cx);
+            return true;
+        }
+        false
+    }
+
+    fn delete_visual(&mut self, view: Range<usize>, cx: &mut Context<Self>) {
+        let Some(p) = self.visual() else { return; };
+        self.replace_visual_selection(p.source_range(view), "", cx);
+    }
+
+    fn replace_visual_selection(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if range.is_empty() { return; }
+        if let Some(edit) = self.visual().map(|p| markdown::replace_visual(self.text(), p, range, text)) {
+            self.apply_edit(edit, cx);
         }
     }
 
@@ -695,15 +1032,19 @@ impl Editor {
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.finish_composition(cx);
         self.doc.selection = 0..self.doc.text.len();
         self.doc.reversed = false;
         self.marked = None;
         self.coalesce = false;
+        self.pending.clear();
+        self.pending_off = None;
         cx.emit(EditorEvent::CursorMoved);
         cx.notify();
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only { return; }
         let Some(snapshot) = self.doc.undo.pop() else { return };
         self.doc.redo.push(Snapshot {
             text: std::mem::take(&mut self.doc.text),
@@ -713,6 +1054,7 @@ impl Editor {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only { return; }
         let Some(snapshot) = self.doc.redo.pop() else { return };
         self.doc.undo.push(Snapshot {
             text: std::mem::take(&mut self.doc.text),
@@ -728,21 +1070,23 @@ impl Editor {
         self.doc.reversed = false;
         self.marked = None;
         self.coalesce = false;
+        self.pending.clear();
+        self.pending_off = None;
         self.after_edit(cx);
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.doc.selection.clone();
         if !sel.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.doc.text[sel].to_owned()));
+            cx.write_to_clipboard(ClipboardItem::new_string(self.selected_plain()));
         }
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         let sel = self.doc.selection.clone();
         if !sel.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.doc.text[sel.clone()].to_owned()));
-            self.replace(sel, "", false, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(self.selected_plain()));
+            if self.visual().is_some() { self.replace_visual_selection(sel, "", cx); } else { self.replace(sel, "", false, cx); }
         }
     }
 
@@ -752,8 +1096,30 @@ impl Editor {
             if self.single_line {
                 text = text.replace('\n', " ");
             }
-            self.replace(self.doc.selection.clone(), &text, false, cx);
+            if self.markdown.is_some() && markdown::newline_for(self.text()) != "\n" {
+                text = text.replace('\n', markdown::newline_for(self.text()));
+            }
+            self.input(self.doc.selection.clone(), &text, false, cx);
         }
+    }
+
+    fn copy_markdown(&mut self, _: &CopyMarkdown, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_selection() { return; }
+        let mut source = self.selection();
+        if let Some(p) = self.visual() {
+            let display = p.view_at(source.start)..p.view_at(source.end);
+            for (_, full, inner) in &p.marks {
+                if display.start <= p.view_at(inner.start) && p.view_at(inner.end) <= display.end {
+                    source.start = source.start.min(full.start);
+                    source.end = source.end.max(full.end);
+                }
+            }
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.doc.text[source].to_owned()));
+    }
+
+    fn paste_markdown(&mut self, _: &PasteMarkdown, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) { self.replace(self.selection(), &text, false, cx); }
     }
 
     // --- Mouse ---------------------------------------------------------------------------
@@ -766,6 +1132,23 @@ impl Editor {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         let Some(byte) = self.byte_at_window_point(event.position) else { return };
+        if let Some(p) = self.visual() {
+            if event.modifiers.control && let Some(target) = p.targets.iter().find(|t| t.range.contains(&byte) && !t.image) && markdown::safe_link(&target.destination) {
+                cx.open_url(&target.destination);
+                return;
+            }
+            if !self.read_only
+                && let Some(view) = self.layout.as_ref().map(|l| l.view_byte_for(l.to_content(event.position)))
+                && let Some(task) = p.segments.iter().find(|s| s.display.contains(&view) && p.tasks.contains(&s.source))
+            {
+                let r = task.source.clone();
+                let old = &self.text()[r.clone()];
+                if let Some(i) = old.find([' ', 'x', 'X']) {
+                    self.replace(r.start + i..r.start + i + 1, if old.as_bytes()[i] == b' ' { "x" } else { " " }, false, cx);
+                    return;
+                }
+            }
+        }
         self.goal_x = None;
         let unit = match event.click_count {
             2 => self.word_at(byte),
@@ -895,8 +1278,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
-        cx.notify();
+        self.finish_composition(cx);
     }
 
     fn replace_text_in_range(
@@ -906,13 +1288,15 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only { return; }
         let range = range
             .map(|r| self.range_to_bytes(&r))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.doc.selection.clone());
         if self.marked.is_some() {
             // Committing an IME composition: its undo step was recorded when it began.
-            self.doc.text.replace_range(range.clone(), text);
+            let text = if self.visual().is_some() { markdown::escape(text) } else { text.to_owned() };
+            self.doc.text.replace_range(range.clone(), &text);
             let caret = range.start + text.len();
             self.doc.selection = caret..caret;
             self.doc.reversed = false;
@@ -920,7 +1304,7 @@ impl EntityInputHandler for Editor {
             self.coalesce = false;
             self.after_edit(cx);
         } else {
-            self.replace(range, text, true, cx);
+            self.input(range, text, true, cx);
         }
     }
 
@@ -932,6 +1316,7 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only { return; }
         let range = range
             .map(|r| self.range_to_bytes(&r))
             .or_else(|| self.marked.clone())
@@ -973,7 +1358,7 @@ impl EntityInputHandler for Editor {
         let end = layout.to_window(layout.point_for(bytes.end));
         Some(Bounds::from_corners(
             point(start.x.min(end.x), start.y.min(end.y)),
-            point(start.x.max(end.x) + px(1.), start.y.max(end.y) + layout.line_height),
+            point(start.x.max(end.x) + px(1.), start.y.max(end.y) + layout.row_height_at(bytes.end)),
         ))
     }
 
@@ -993,16 +1378,23 @@ impl EntityInputHandler for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A field takes the theme's chrome font; the document takes the user's font.
+        let t = *cx.theme();
+        let (bg, family, size, leading) = if self.single_line {
+            (t.field_bg, SharedString::from(t.ui_font), px(t.type_control), 1.3)
+        } else {
+            (t.editor_bg, self.font_family.clone(), self.font_size, t.editor_leading)
+        };
         div()
             .id("editor")
-            .key_context(KEY_CONTEXT)
+            .key_context(if self.markdown.is_some() { "Editor MarkdownEditor" } else { KEY_CONTEXT })
             .track_focus(&self.focus)
             .size_full()
-            .bg(self.background)
-            .text_color(c(colors::TEXT_BODY))
-            .font_family(self.font_family.clone())
-            .text_size(self.font_size)
-            .line_height(relative(if self.single_line { 1.3 } else { theme::EDITOR_LEADING }))
+            .bg(bg)
+            .text_color(t.text)
+            .font_family(family)
+            .text_size(size)
+            .line_height(relative(leading))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_word_left))
@@ -1041,6 +1433,10 @@ impl Render for Editor {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::copy_markdown))
+            .on_action(cx.listener(Self::paste_markdown))
+            .on_action(cx.listener(Self::toggle_bold))
+            .on_action(cx.listener(Self::toggle_italic))
             .child(EditorElement { editor: cx.entity() })
     }
 }
@@ -1052,7 +1448,10 @@ struct Paragraph {
     start: usize,
     top: Pixels,
     height: Pixels,
+    row_height: Pixels,
+    wide: bool,
     line: WrappedLine,
+    image: Option<(Arc<gpui::RenderImage>, Size<Pixels>, Pixels)>,
 }
 
 /// The shaped text of one frame, shared by painting, hit testing and caret movement.
@@ -1065,16 +1464,25 @@ struct Layout {
     content_width: Pixels,
     content_height: Pixels,
     text_len: usize,
+    projection: Option<Rc<Projection>>,
 }
 
 impl Layout {
     /// Window coordinates → content coordinates (relative to the first glyph, unscrolled).
     fn to_content(&self, p: Point<Pixels>) -> Point<Pixels> {
-        p - self.bounds.origin - self.padding + self.scroll
+        let raw = p - self.bounds.origin - self.padding;
+        let y = raw.y + self.scroll.y;
+        point(raw.x + self.scroll_x_at(y), y)
     }
 
     fn to_window(&self, p: Point<Pixels>) -> Point<Pixels> {
-        p + self.bounds.origin + self.padding - self.scroll
+        p + self.bounds.origin + self.padding - point(self.scroll_x_at(p.y), self.scroll.y)
+    }
+
+    fn scroll_x_at(&self, y: Pixels) -> Pixels {
+        if self.projection.is_none() || self.paragraphs.get(self.paragraphs.partition_point(|p| y >= p.top + p.height)).is_some_and(|p| p.wide) {
+            self.scroll.x
+        } else { px(0.) }
     }
 
     fn view(&self) -> Size<Pixels> {
@@ -1095,32 +1503,53 @@ impl Layout {
 
     /// Top-left of the caret position at `byte`, in content coordinates.
     fn point_for(&self, byte: usize) -> Point<Pixels> {
-        let Some(p) = self
-            .paragraphs
-            .iter()
-            .find(|p| byte <= p.start + p.line.len())
-            .or(self.paragraphs.last())
+        self.view_point_for(self.view_at(byte))
+    }
+
+    fn view_at(&self, byte: usize) -> usize { self.projection.as_ref().map_or(byte, |p| p.view_at(byte)) }
+
+    fn paragraph_at(&self, view: usize) -> Option<&Paragraph> {
+        self.paragraphs.get(self.paragraphs.partition_point(|p| view > p.start + p.line.len())).or(self.paragraphs.last())
+    }
+
+    fn row_height_at(&self, byte: usize) -> Pixels {
+        self.paragraph_at(self.view_at(byte)).map_or(self.line_height, |p| p.row_height)
+    }
+
+    fn view_point_for(&self, byte: usize) -> Point<Pixels> {
+        let Some(p) = self.paragraph_at(byte)
         else {
             return point(px(0.), px(0.));
         };
+        if byte < p.start { return point(px(0.), p.top); }
         let local = byte.saturating_sub(p.start).min(p.line.len());
-        let mut pos = p.line.position_for_index(local, self.line_height).unwrap_or_default();
+        let mut pos = p.line.position_for_index(local, p.row_height).unwrap_or_default();
         pos.y += p.top;
         pos
     }
 
     /// The byte nearest a point in content coordinates.
     fn byte_for(&self, pos: Point<Pixels>) -> usize {
+        let at = self.view_byte_for(pos);
+        self.projection.as_ref().map_or(at, |p| {
+            let left = p.source_at(at, false);
+            let right = p.source_at(at, true);
+            // At a paragraph's right edge prefer the editable text before hidden closers.
+            let at_eol = p.display.as_bytes().get(at).is_none_or(|b| *b == b'\n');
+            if at_eol { left } else { right }
+        })
+    }
+
+    fn view_byte_for(&self, pos: Point<Pixels>) -> usize {
         let Some(p) = self
             .paragraphs
-            .iter()
-            .find(|p| pos.y < p.top + p.height)
+            .get(self.paragraphs.partition_point(|p| pos.y >= p.top + p.height))
             .or(self.paragraphs.last())
         else {
             return 0;
         };
         let y = (pos.y - p.top).clamp(px(0.), p.height - px(1.));
-        let local = match p.line.closest_index_for_position(point(pos.x.max(px(0.)), y), self.line_height) {
+        let local = match p.line.closest_index_for_position(point(pos.x.max(px(0.)), y), p.row_height) {
             Ok(i) | Err(i) => i,
         };
         p.start + local.min(p.line.len())
@@ -1131,23 +1560,26 @@ impl Layout {
         let full_right = self.content_width.max(self.view().width);
         let a = self.point_for(range.start);
         let b = self.point_for(range.end);
-        let lh = self.line_height;
+        if a == b { return Vec::new(); }
         let mut rects = Vec::new();
-        let mut rect = |x0: Pixels, y: Pixels, x1: Pixels| {
+        let mut rect = |x0: Pixels, y: Pixels, x1: Pixels, lh: Pixels| {
             let tl = self.to_window(point(x0, y));
-            let br = self.to_window(point(x1.max(x0 + px(4.)), y + lh));
+            let br = tl + point((x1 - x0).max(px(4.)), lh);
             rects.push(Bounds::from_corners(tl, br));
         };
         if a.y == b.y {
-            rect(a.x, a.y, b.x);
+            rect(a.x, a.y, b.x, self.row_height_at(range.start));
         } else {
-            rect(a.x, a.y, full_right);
-            let mut y = a.y + lh;
+            let row = |y| self.paragraphs.get(self.paragraphs.partition_point(|p| y >= p.top + p.height)).map_or(self.line_height, |p| p.row_height);
+            let ah = row(a.y);
+            rect(a.x, a.y, full_right, ah);
+            let mut y = a.y + ah;
             while y < b.y {
-                rect(px(0.), y, full_right);
-                y += lh;
+                let h = row(y);
+                rect(px(0.), y, full_right, h);
+                y += h;
             }
-            rect(px(0.), b.y, b.x);
+            rect(px(0.), b.y, b.x, self.row_height_at(range.end));
         }
         rects
     }
@@ -1219,12 +1651,18 @@ impl Element for EditorElement {
             strikethrough: None,
         };
 
+        let t = *cx.theme();
         let editor = self.editor.read(cx);
-        let text = editor.doc.text.clone();
-        let marked = editor.marked.clone();
+        let source_len = editor.doc.text.len();
+        let syntax = editor.projection.clone();
+        let projection = syntax.clone().filter(|_| editor.mode() == Some(Mode::Visual));
+        let text = projection.as_ref().map_or(editor.doc.text.as_str(), |p| &p.display);
+        let view_range = |r: &Range<usize>| projection.as_ref().map_or_else(|| r.clone(), |p| p.view_at(r.start)..p.view_at(r.end));
+        let marked = editor.marked.as_ref().map(view_range);
         let focused = editor.focus.is_focused(window);
         let caret_on = editor.caret_on;
         let selection = editor.doc.selection.clone();
+        let display_selection = view_range(&selection);
         let cursor = editor.cursor();
         let placeholder_text = editor.placeholder.clone();
         let highlights = editor.highlights.clone();
@@ -1233,30 +1671,64 @@ impl Element for EditorElement {
             // Centre the one line vertically in whatever height the field has.
             padding.y = ((bounds.size.height - line_height) / 2.).max(px(0.));
         }
-        let wrap_width =
-            editor.wrap.then(|| (bounds.size.width - padding.x * 2.).max(px(40.)));
+        let sparse = editor.large_rows.as_deref();
+        let wrap_width = (sparse.is_none() && (editor.wrap || projection.is_some())).then(|| (bounds.size.width - padding.x * 2.).max(px(40.)));
 
         // Shape each hard line on its own so byte offsets stay exact.
         let mut paragraphs = Vec::new();
         let mut top = px(0.);
-        let mut start = 0;
         let mut content_width = px(0.);
-        for piece in text.split('\n') {
-            let end = start + piece.len();
-            let runs = runs_for(&base_run, start..end, marked.as_ref());
+        let mut virtual_scroll = editor.doc.scroll_y;
+        let ranges: Box<dyn Iterator<Item = Range<usize>> + '_> = if let Some(rows) = sparse {
+            let count = ((bounds.size.height / line_height).ceil() as usize).max(1);
+            let mut first = (editor.doc.scroll_y / line_height).floor().max(0.) as usize;
+            if editor.autoscroll {
+                let row = rows.partition_point(|line| line.end < cursor);
+                if row < first || row >= first + count {
+                    first = row.saturating_sub(count / 2);
+                    virtual_scroll = line_height * first as f32;
+                }
+            }
+            first = first.saturating_sub(3).min(rows.len());
+            top = line_height * first as f32;
+            Box::new(rows[first..(first + count + 8).min(rows.len())].iter().cloned())
+        } else { Box::new(markdown::hard_lines(text)) };
+        for range in ranges {
+            let (start, end) = (range.start, range.end);
+            let piece = &text[range];
+            let selected = t
+                .selected_editor_text()
+                .filter(|_| marked.is_none() && !selection.is_empty())
+                .map(|color| (&display_selection, color));
+            let (runs, heading, wide) = if let Some(p) = &syntax {
+                markdown_runs(&base_run, start..end, p, projection.is_some(), marked.as_ref(), selected, &t)
+            } else { (runs_for(&base_run, start..end, marked.as_ref(), selected), 0, false) };
+            let scale = match heading { 1 => 1.85, 2 => 1.55, 3 => 1.35, 4 => 1.2, 5 => 1.1, _ => 1. };
+            let row_height = line_height * scale;
             let line = window
                 .text_system()
-                .shape_text(SharedString::from(piece.to_owned()), font_size, &runs, wrap_width, None)
+                .shape_text(SharedString::from(piece.to_owned()), font_size * scale, &runs, if wide { None } else { wrap_width }, None)
                 .ok()
                 .and_then(|mut lines| lines.pop())
                 .unwrap_or_default();
-            let size = line.size(line_height);
+            let size = line.size(row_height);
             content_width = content_width.max(size.width);
-            let height = size.height.max(line_height);
-            paragraphs.push(Paragraph { start, top, height, line });
+            let height = size.height.max(row_height);
+            let image = projection.as_ref().and_then(|p| p.targets.iter()
+                .filter(|target| target.image && (start..end).contains(&p.view_at(target.range.start)))
+                .find_map(|target| editor.images.get(&target.destination)?.clone()))
+                .map(|img| {
+                    let size = img.size(0);
+                    let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
+                    let scale = (f32::from(wrap_width.unwrap_or(px(520.))) / w).min(360. / h).min(1.);
+                    (img, gpui::size(px(w * scale), px(h * scale)), height + px(4.))
+                });
+            let height = height + image.as_ref().map_or(px(0.), |(_, size, offset)| size.height + *offset - height + px(6.));
+            paragraphs.push(Paragraph { start, top, height, row_height, wide, line, image });
             top += height;
-            start = end + 1;
         }
+        if let Some(rows) = sparse { top = line_height * rows.len() as f32; }
+        let empty = text.is_empty() && source_len == 0;
 
         let mut layout = Layout {
             bounds,
@@ -1266,7 +1738,8 @@ impl Element for EditorElement {
             paragraphs,
             content_width,
             content_height: top,
-            text_len: text.len(),
+            text_len: source_len,
+            projection,
         };
 
         // Scroll: keep the caret in view after edits and moves, and clamp after resizes.
@@ -1274,17 +1747,22 @@ impl Element for EditorElement {
         let scroll = self.editor.update(cx, |editor, _| {
             let (max_x, max_y) = (layout.max_scroll_x(), layout.max_scroll());
             let mut x = editor.doc.scroll_x.clamp(px(0.), max_x);
-            let mut y = editor.doc.scroll_y.clamp(px(0.), max_y);
-            if editor.autoscroll {
+            let mut y = virtual_scroll.clamp(px(0.), max_y);
+            if let Some(anchor) = editor.scroll_anchor.take() {
+                y = layout.point_for(anchor).y.clamp(px(0.), max_y);
+                editor.autoscroll = false;
+            } else if editor.autoscroll {
                 editor.autoscroll = false;
                 let caret = layout.point_for(cursor);
                 if caret.y < y {
                     y = caret.y;
-                } else if caret.y + line_height > y + view.height {
-                    y = caret.y + line_height - view.height;
+                } else if caret.y + layout.row_height_at(cursor) > y + view.height {
+                    y = caret.y + layout.row_height_at(cursor) - view.height;
                 }
                 let margin = px(24.).min(view.width / 4.);
-                if caret.x < x + margin {
+                if layout.projection.is_some() && !layout.paragraph_at(layout.view_at(cursor)).is_some_and(|p| p.wide) {
+                    // Horizontal scrolling belongs to code and tables in Visual mode.
+                } else if caret.x < x + margin {
                     x = caret.x - margin;
                 } else if caret.x > x + view.width - margin {
                     x = caret.x - view.width + margin;
@@ -1300,29 +1778,30 @@ impl Element for EditorElement {
 
         // Search matches, then the selection, both behind the text.
         let mut quads = Vec::new();
-        let match_color = theme::ca(colors::ACCENT, 0.28);
-        for range in highlights.iter().filter(|r| r.end <= text.len()) {
+        let corner = if t.classic { px(0.) } else { px(2.) };
+        for range in highlights.iter().filter(|r| r.end <= source_len) {
             for rect in layout.range_rects(range.clone()) {
-                quads.push(fill(rect, match_color).corner_radii(px(2.)));
+                quads.push(fill(rect, t.match_bg).corner_radii(corner));
             }
         }
         if !selection.is_empty() && marked.is_none() {
             for rect in layout.range_rects(selection.clone()) {
-                quads.push(fill(rect, c(theme::EDITOR_SELECTION)));
+                quads.push(fill(rect, t.selection));
             }
         }
 
         let caret = (focused && caret_on && selection.is_empty()).then(|| {
             let pos = layout.to_window(layout.point_for(cursor));
+            let line_height = layout.row_height_at(cursor);
             let inset = (line_height * 0.15).round();
             fill(
                 Bounds::new(point(pos.x, pos.y + inset), size(CARET_WIDTH, line_height - inset * 2.)),
-                c(colors::TEXT_PRIMARY),
+                t.caret,
             )
         });
 
-        let placeholder = text.is_empty().then(|| {
-            let run = TextRun { len: placeholder_text.len(), color: c(colors::TEXT_FAINT), ..base_run.clone() };
+        let placeholder = empty.then(|| {
+            let run = TextRun { len: placeholder_text.len(), color: t.text_faint, ..base_run.clone() };
             window
                 .text_system()
                 .shape_text(placeholder_text, font_size, &[run], wrap_width, None)
@@ -1343,9 +1822,9 @@ impl Element for EditorElement {
             scrollbars.push(
                 fill(
                     Bounds::new(point(bounds.right() - px(8.), bounds.top() + at + px(2.)), size(px(5.), len - px(4.))),
-                    c(colors::BORDER_STRONG),
+                    t.border_strong,
                 )
-                .corner_radii(px(2.5)),
+                .corner_radii(if t.classic { px(0.) } else { px(2.5) }),
             );
         }
         if layout.max_scroll_x() > px(0.) && !self.editor.read(cx).single_line {
@@ -1354,9 +1833,9 @@ impl Element for EditorElement {
             scrollbars.push(
                 fill(
                     Bounds::new(point(bounds.left() + at + px(2.), bounds.bottom() - px(8.)), size(len - px(4.), px(5.))),
-                    c(colors::BORDER_STRONG),
+                    t.border_strong,
                 )
-                .corner_radii(px(2.5)),
+                .corner_radii(if t.classic { px(0.) } else { px(2.5) }),
             );
         }
 
@@ -1403,12 +1882,16 @@ impl Element for EditorElement {
                 }
                 let _ = p.line.paint(
                     layout.to_window(point(px(0.), p.top)),
-                    layout.line_height,
+                    p.row_height,
                     TextAlign::Left,
                     None,
                     window,
                     cx,
                 );
+                if let Some((image, size, offset)) = &p.image {
+                    let image_bounds = Bounds::new(layout.to_window(point(px(0.), p.top + *offset)), *size);
+                    let _ = window.paint_image(bounds, image_bounds, gpui::Corners::default(), image.clone(), 0, false);
+                }
             }
             if let Some(caret) = state.caret.take() {
                 window.paint_quad(caret);
@@ -1464,26 +1947,91 @@ impl Element for EditorElement {
     }
 }
 
-/// Text runs for the paragraph `range`, underlining the part inside an IME composition.
-fn runs_for(base: &TextRun, range: Range<usize>, marked: Option<&Range<usize>>) -> Vec<TextRun> {
-    let len = range.len();
-    let run = |len| TextRun { len, ..base.clone() };
-    let Some(m) = marked else { return vec![run(len)] };
-    let ms = m.start.clamp(range.start, range.end) - range.start;
-    let me = m.end.clamp(range.start, range.end) - range.start;
-    if ms >= me {
-        return vec![run(len)];
+fn markdown_runs(
+    base: &TextRun, range: Range<usize>, p: &Projection, visual: bool,
+    marked: Option<&Range<usize>>, selected: Option<(&Range<usize>, Hsla)>, t: &theme::Theme,
+) -> (Vec<TextRun>, u8, bool) {
+    if range.is_empty() { return (vec![base.clone()], 0, false); }
+    let extent = |s: &markdown::Segment| if visual { s.display.clone() } else { s.source.clone() };
+    let i = p.segments.partition_point(|s| extent(s).end <= range.start);
+    let segments = &p.segments[i..];
+    let mut cuts = vec![range.start, range.end];
+    let mut heading = 0;
+    let mut wide = false;
+    for s in segments.iter().take_while(|s| extent(s).start < range.end) {
+        let r = extent(s);
+        cuts.extend([r.start.max(range.start), r.end.min(range.end)]);
+        if visual { heading = heading.max(s.style.heading); wide |= s.style.wide; }
     }
-    let underline =
-        UnderlineStyle { color: Some(base.color), thickness: px(1.), wavy: false };
-    [
-        run(ms),
-        TextRun { len: me - ms, underline: Some(underline), ..base.clone() },
-        run(len - me),
-    ]
-    .into_iter()
-    .filter(|r| r.len > 0)
-    .collect()
+    for r in [marked, selected.map(|(r, _)| r)].into_iter().flatten() {
+        cuts.extend([r.start.clamp(range.start, range.end), r.end.clamp(range.start, range.end)]);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut runs = Vec::new();
+    for w in cuts.windows(2) {
+        let (at, end) = (w[0], w[1]);
+        let s = if visual {
+            let i = segments.partition_point(|s| s.display.end <= at);
+            segments.get(i).filter(|s| s.display.contains(&at)).map_or(markdown::Style::default(), |s| s.style)
+        } else {
+            let i = segments.partition_point(|s| s.source.end <= at);
+            segments.get(i).filter(|s| s.source.contains(&at)).map_or(markdown::Style { muted: true, ..Default::default() }, |s| s.style)
+        };
+        let mut run = base.clone();
+        run.len = end - at;
+        if (s.code || s.table) && visual { run.font.family = "Liberation Mono".into(); }
+        if s.code && visual { run.background_color = Some(t.field_bg); }
+        if s.bold { run.font.weight = FontWeight::SEMIBOLD; }
+        if s.italic {
+            // The bundled Inter instances are upright. Use an installed family with an italic face.
+            if run.font.family.as_ref() == "Inter" { run.font.family = "Liberation Sans".into(); }
+            run.font.style = FontStyle::Italic;
+        }
+        if s.muted { run.color = t.text_muted; }
+        if s.link { run.color = t.focus; }
+        if let Some((r, color)) = selected.filter(|(r, _)| r.contains(&at)) { let _ = r; run.color = color; }
+        if s.link || marked.is_some_and(|r| r.contains(&at)) { run.underline = Some(UnderlineStyle { color: Some(run.color), thickness: px(1.), wavy: false }); }
+        if s.strike { run.strikethrough = Some(StrikethroughStyle { color: Some(run.color), thickness: px(1.) }); }
+        runs.push(run);
+    }
+    (runs, heading, wide)
+}
+
+/// Text runs for the paragraph `range`: the part inside an IME composition underlined, and
+/// the selected part in `selected`'s colour (classic paints selected text white).
+fn runs_for(
+    base: &TextRun,
+    range: Range<usize>,
+    marked: Option<&Range<usize>>,
+    selected: Option<(&Range<usize>, Hsla)>,
+) -> Vec<TextRun> {
+    let len = range.len();
+    if len == 0 {
+        return vec![TextRun { len: 0, ..base.clone() }];
+    }
+    let local = |r: &Range<usize>| {
+        (r.start.clamp(range.start, range.end) - range.start)..(r.end.clamp(range.start, range.end) - range.start)
+    };
+    let marked = marked.map(local);
+    let selected = selected.map(|(r, color)| (local(r), color));
+    let mut cuts = vec![0, len];
+    cuts.extend(marked.iter().flat_map(|m| [m.start, m.end]));
+    cuts.extend(selected.iter().flat_map(|(s, _)| [s.start, s.end]));
+    cuts.sort_unstable();
+    cuts.dedup();
+    let underline = UnderlineStyle { color: Some(base.color), thickness: px(1.), wavy: false };
+    cuts.windows(2)
+        .map(|w| {
+            let at = w[0];
+            let color = match &selected {
+                Some((s, color)) if s.contains(&at) => *color,
+                _ => base.color,
+            };
+            let underline = marked.as_ref().filter(|m| m.contains(&at)).map(|_| underline);
+            TextRun { len: w[1] - w[0], color, underline, ..base.clone() }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1500,10 +2048,31 @@ mod tests {
             underline: None,
             strikethrough: None,
         };
-        let runs = runs_for(&base, 10..20, Some(&(12..15)));
+        let runs = runs_for(&base, 10..20, Some(&(12..15)), None);
         assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), vec![2, 3, 5]);
         assert!(runs[1].underline.is_some());
-        assert_eq!(runs_for(&base, 10..20, Some(&(0..5))).len(), 1);
-        assert_eq!(runs_for(&base, 10..10, None)[0].len, 0);
+        assert_eq!(runs_for(&base, 10..20, Some(&(0..5)), None).len(), 1);
+        assert_eq!(runs_for(&base, 10..10, None, None)[0].len, 0);
+    }
+
+    #[test]
+    fn selected_runs_take_the_selection_colour() {
+        let base = TextRun {
+            len: 0,
+            font: gpui::font("Inter"),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let white = gpui::white();
+        // The selection runs from the previous line into this one.
+        let runs = runs_for(&base, 10..20, None, Some((&(5..14), white)));
+        assert_eq!(runs.iter().map(|r| (r.len, r.color == white)).collect::<Vec<_>>(), vec![(4, true), (6, false)]);
+        // Composition and selection overlapping.
+        let runs = runs_for(&base, 0..10, Some(&(2..6)), Some((&(4..8), white)));
+        assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), vec![2, 2, 2, 2, 2]);
+        assert_eq!(runs.iter().map(|r| r.underline.is_some()).collect::<Vec<_>>(), vec![false, true, true, false, false]);
+        assert_eq!(runs.iter().map(|r| r.color == white).collect::<Vec<_>>(), vec![false, false, true, true, false]);
     }
 }

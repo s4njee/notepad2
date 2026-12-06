@@ -5,7 +5,7 @@ use gpui::{Context, Focusable, Window, div, prelude::*};
 use crate::{
     app::{GoTo, Notepad},
     dialog::{self, Modal},
-    theme::{c, colors},
+    theme::ActiveTheme,
 };
 
 /// Parse what was typed against a note of `lines` lines.
@@ -30,6 +30,7 @@ impl Notepad {
         let lines = self.editor.read(cx).line_count();
         match parse_line(self.go_to.field.read(cx).text(), lines) {
             Ok(line) => {
+                self.change_markdown_mode(crate::markdown::Mode::Source, false, cx);
                 self.editor.update(cx, |e, cx| e.go_to_line(line, cx));
                 self.close_modal(window, cx);
             }
@@ -41,24 +42,25 @@ impl Notepad {
     }
 
     pub(crate) fn render_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = *cx.theme();
         let focused = self.go_to.field.focus_handle(cx).is_focused(window);
         let lines = self.editor.read(cx).line_count();
-        dialog::panel("go-to", &self.dialog_focus, 300., "Go To Line")
+        dialog::panel(&t, "go-to", &self.dialog_focus, 300., "Go To Line")
             .child(
                 div()
-                    .text_color(c(colors::TEXT_MUTED))
+                    .text_color(t.text_muted)
                     .child(format!("Line number (1–{lines}):")),
             )
-            .child(dialog::field(focused).child(self.go_to.field.clone()))
-            .child(dialog::error_line(self.go_to.error.clone()))
+            .child(dialog::field(&t, focused).child(self.go_to.field.clone()))
+            .child(dialog::error_line(&t, self.go_to.error.clone()))
             .child(
                 dialog::footer()
                     .child(
-                        dialog::button("go-to-ok", "Go To", true)
+                        dialog::button(&t, "go-to-ok", "Go To", true)
                             .on_click(cx.listener(|app, _, window, cx| app.go_to_submit(window, cx))),
                     )
                     .child(
-                        dialog::button("go-to-cancel", "Cancel", false)
+                        dialog::button(&t, "go-to-cancel", "Cancel", false)
                             .on_click(cx.listener(|app, _, window, cx| app.close_modal(window, cx))),
                     ),
             )

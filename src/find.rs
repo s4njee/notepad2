@@ -12,7 +12,7 @@ use crate::{
     app::{Find, FindNext, Notepad, Replace, tabular},
     dialog,
     editor::{Editor, EditorEvent},
-    theme::{c, ca, colors, values},
+    theme::{ActiveTheme, Bevel},
 };
 
 actions!(find, [FindPrevious, CloseFind, ToggleMatchCase, ReplaceNext, ReplaceAll]);
@@ -110,7 +110,7 @@ impl Notepad {
     // --- Opening and closing -----------------------------------------------------------
 
     fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.editor.read(cx).selected_text().to_owned();
+        let selected = self.editor.read(cx).selected_plain();
         self.find.open = true;
         self.find.replace_mode = replace;
         if !selected.is_empty() && !selected.contains('\n') {
@@ -152,7 +152,12 @@ impl Notepad {
             return;
         }
         let query = self.find.query_text(cx);
-        let matches = find_all(self.editor.read(cx).text(), &query, self.settings.match_case);
+        let e = self.editor.read(cx);
+        let matches = if e.mode() == Some(crate::markdown::Mode::Visual) && let Some(p) = e.projection() {
+            let mut mapped: Vec<_> = find_all(&p.display, &query, self.settings.match_case).into_iter().map(|r| p.source_range(r)).filter(|r| !r.is_empty()).collect();
+            mapped.dedup();
+            mapped
+        } else { find_all(e.text(), &query, self.settings.match_case) };
         self.editor.update(cx, |e, cx| e.set_highlights(matches.clone(), cx));
         self.find.matches = matches;
         cx.notify();
@@ -234,7 +239,7 @@ impl Notepad {
     fn replace_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.current_match(cx) {
             let m = self.find.matches[ix].clone();
-            let with = self.find.replacement.read(cx).text().to_owned();
+            let Some(with) = self.prepare_replacement(std::slice::from_ref(&m), cx) else { return; };
             self.editor.update(cx, |e, cx| e.replace_range(m, &with, cx));
             self.refresh_matches(cx);
         }
@@ -256,7 +261,8 @@ impl Notepad {
         if self.find.matches.is_empty() {
             return;
         }
-        let with = self.find.replacement.read(cx).text().to_owned();
+        let matches = self.find.matches.clone();
+        let Some(with) = self.prepare_replacement(&matches, cx) else { return; };
         let text = self.editor.read(cx).text();
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
@@ -270,6 +276,25 @@ impl Notepad {
         self.refresh_matches(cx);
     }
 
+    fn prepare_replacement(&mut self, matches: &[Range<usize>], cx: &mut Context<Self>) -> Option<String> {
+        use crate::markdown::{self, Mode};
+        let e = self.editor.read(cx);
+        if e.read_only() { return None; }
+        let with = self.find.replacement.read(cx).text().to_owned();
+        if e.mode() != Some(Mode::Visual) { return Some(with); }
+        let p = e.projection()?;
+        if let Some(r) = matches.iter().find(|r| {
+            let view = p.view_at(r.start)..p.view_at(r.end);
+            !p.is_literal(r) || e.text()[(*r).clone()] != p.display[view]
+        }).cloned() {
+            self.change_markdown_mode(Mode::Source, false, cx);
+            self.editor.update(cx, |e, cx| e.select_range(r, cx));
+            self.notify_user("This match crosses Markdown formatting. Review or replace it in Source.", cx);
+            return None;
+        }
+        Some(markdown::escape(&with))
+    }
+
     pub(crate) fn find_handlers<E: InteractiveElement>(&self, root: E, cx: &mut Context<Self>) -> E {
         root.on_action(cx.listener(Self::find_action))
             .on_action(cx.listener(Self::replace_action))
@@ -280,6 +305,7 @@ impl Notepad {
     // --- Rendering -----------------------------------------------------------------------
 
     pub(crate) fn render_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = *cx.theme();
         let focused = |field: &Entity<Editor>, window: &Window, cx: &App| field.focus_handle(cx).is_focused(window);
         let query_focused = focused(&self.find.query, window, cx);
         let replace_focused = focused(&self.find.replacement, window, cx);
@@ -294,48 +320,34 @@ impl Notepad {
         let match_case = self.settings.match_case;
 
         let icon_button = |id: &'static str, icon: &'static str, enabled: bool| {
-            div()
+            let button = div()
                 .id(id)
+                .relative()
                 .size(px(26.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(values::RADIUS_CONTROL))
-                .when(enabled, |d| d.hover(|d| d.bg(c(colors::BG_CONTROL_ACTIVE))))
-                .child(svg().path(icon).size(px(14.)).text_color(c(if enabled {
-                    colors::TEXT_BODY
-                } else {
-                    colors::STATE_DISABLED
-                })))
+                .rounded(px(t.radius_control))
+                .when(enabled, |d| d.hover(|d| d.bg(t.control_hover)))
+                .child(svg().path(icon).size(px(14.)).text_color(if enabled { t.text } else { t.text_disabled }));
+            t.bevel(button.when(t.classic, |d| d.size(px(23.)).bg(t.control_bg)), Bevel::Raised)
         };
         let text_button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .h(px(26.))
-                .px(px(10.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .rounded(px(values::RADIUS_CONTROL))
-                .border_1()
-                .border_color(c(colors::BORDER_CONTROL))
-                .bg(c(colors::BG_CONTROL))
-                .hover(|d| d.bg(c(colors::BG_CONTROL_ACTIVE)))
-                .child(label)
+            dialog::button(&t, id, label, false).h(px(if t.classic { 23. } else { 26. })).px(px(10.)).flex_shrink_0()
         };
 
         let query_row = div()
             .flex()
             .items_center()
             .gap(px(4.))
-            .child(dialog::field(query_focused).flex_1().min_w_0().h(px(28.)).child(self.find.query.clone()))
+            .child(dialog::field(&t, query_focused).flex_1().min_w_0().h(px(if t.classic { 23. } else { 28. })).child(self.find.query.clone()))
             .child(
                 div()
                     .w(px(68.))
                     .flex_shrink_0()
-                    .text_size(px(values::TYPE_META))
-                    .text_color(c(if has_query && n == 0 { colors::STATUS_ERROR } else { colors::TEXT_MUTED }))
+                    .text_size(px(t.type_meta))
+                    .text_color(if has_query && n == 0 { t.danger } else { t.text_muted })
                     .font_features(tabular())
                     .text_center()
                     .child(count),
@@ -348,29 +360,31 @@ impl Notepad {
                 icon_button("find-next", "icons/arrow-down.svg", n > 0)
                     .on_click(cx.listener(|app, _, window, cx| app.find_step(false, window, cx))),
             )
-            .child(
+            .child(t.bevel(
                 div()
                     .id("match-case")
-                    .size(px(26.))
+                    .relative()
+                    .size(px(if t.classic { 23. } else { 26. }))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(values::RADIUS_CONTROL))
+                    .rounded(px(t.radius_control))
                     .font_weight(FontWeight::MEDIUM)
-                    .when(match_case, |d| {
-                        d.bg(ca(colors::ACCENT_ALTERNATE_INDIGO, 0.35)).text_color(c(colors::TEXT_PRIMARY))
-                    })
-                    .when(!match_case, |d| d.text_color(c(colors::TEXT_MUTED)).hover(|d| d.bg(c(colors::BG_CONTROL_ACTIVE))))
+                    .when(match_case && !t.classic, |d| d.bg(t.accent.opacity(0.35)).text_color(t.text_strong))
+                    .when(!match_case && !t.classic, |d| d.text_color(t.text_muted).hover(|d| d.bg(t.control_hover)))
+                    .when(t.classic, |d| d.bg(t.control_bg).text_color(t.text))
                     .child("Aa")
                     .on_click(cx.listener(|app, _, window, cx| app.toggle_match_case(&ToggleMatchCase, window, cx))),
-            )
+                // A toggle that is on looks pressed in.
+                if match_case { Bevel::Pressed } else { Bevel::Raised },
+            ))
             .child(
                 icon_button("find-close", "icons/close.svg", true)
                     .on_click(cx.listener(|app, _, window, cx| app.close_find(window, cx))),
             );
 
-        div()
+        let bar = div()
             .id("find-bar")
             .key_context(KEY_CONTEXT)
             .absolute()
@@ -383,13 +397,13 @@ impl Notepad {
             .gap(px(6.))
             .occlude()
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-            .bg(c(colors::BG_ELEVATED))
-            .border_1()
-            .border_color(c(colors::BORDER_MENU_DIVIDER))
-            .rounded(px(values::RADIUS_CARD))
-            .shadow(vec![gpui::BoxShadow::new(px(0.), px(6.), ca(0x000000, 0.4)).blur_radius(px(16.))])
-            .text_size(px(values::TYPE_CONTROL))
-            .text_color(c(colors::TEXT_BODY))
+            .bg(t.panel_bg)
+            .when(!t.classic, |d| d.border_1().border_color(t.divider))
+            .rounded(px(t.radius_card))
+            .shadow(t.drop_shadow(6., 16.))
+            .font_family(t.ui_font)
+            .text_size(px(t.type_control))
+            .text_color(t.text)
             .on_action(cx.listener(Self::close_find_action))
             .on_action(cx.listener(Self::toggle_match_case))
             .on_action(cx.listener(Self::replace_next_action))
@@ -402,10 +416,10 @@ impl Notepad {
                         .items_center()
                         .gap(px(4.))
                         .child(
-                            dialog::field(replace_focused)
+                            dialog::field(&t, replace_focused)
                                 .flex_1()
                                 .min_w_0()
-                                .h(px(28.))
+                                .h(px(if t.classic { 23. } else { 28. }))
                                 .child(self.find.replacement.clone()),
                         )
                         .child(
@@ -417,7 +431,8 @@ impl Notepad {
                                 .on_click(cx.listener(|app, _, window, cx| app.replace_all(&ReplaceAll, window, cx))),
                         ),
                 )
-            })
+            });
+        t.bevel(bar, Bevel::Raised)
     }
 }
 

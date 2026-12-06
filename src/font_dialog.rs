@@ -1,4 +1,5 @@
-//! Format → Font…: the editor's typeface and size. The chrome keeps Inter.
+//! Format → Font…: the editor's typeface and size. The menus and dialogs keep the
+//! theme's font; "Use Theme Font" goes back to the theme's editor font.
 
 use gpui::{
     Context, FontWeight, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div,
@@ -8,7 +9,7 @@ use gpui::{
 use crate::{
     app::{ChooseFont, Notepad},
     dialog::{self, Modal},
-    theme::{self, c, ca, colors, values},
+    theme::{self, ActiveTheme, Bevel},
 };
 
 pub const SIZES: [f32; 16] = [8., 9., 10., 11., 12., 13., 14., 15., 16., 18., 20., 22., 24., 28., 32., 36.];
@@ -32,14 +33,17 @@ pub fn clean_families(mut names: Vec<String>) -> Vec<SharedString> {
 impl Notepad {
     pub(crate) fn choose_font(&mut self, _: &ChooseFont, window: &mut Window, cx: &mut Context<Self>) {
         let families = clean_families(cx.text_system().all_font_names());
+        let t = *cx.theme();
+        let current = self.settings.editor_family(&t);
         let family = families
             .iter()
-            .position(|f| f.as_ref() == self.settings.font_family)
+            .position(|f| f.as_ref() == current)
             .or_else(|| families.iter().position(|f| f.as_ref() == theme::SANS))
             .unwrap_or(0);
         let scroll = UniformListScrollHandle::new();
         scroll.scroll_to_item(family, ScrollStrategy::Center);
-        self.font_dialog = Some(FontDialog { families, family, size: self.settings.font_size, scroll });
+        let size = self.settings.editor_base_size(&t);
+        self.font_dialog = Some(FontDialog { families, family, size, scroll });
         self.open_modal(Modal::Font, window, cx);
     }
 
@@ -57,33 +61,43 @@ impl Notepad {
         if let Some(d) = self.font_dialog.take()
             && let Some(family) = d.families.get(d.family)
         {
-            self.settings.font_family = family.to_string();
-            self.settings.font_size = d.size;
+            self.settings.editor_font = Some(family.to_string());
+            self.settings.editor_size = Some(d.size);
             self.apply_font(cx);
             self.save_settings();
         }
         self.close_modal(window, cx);
     }
 
+    /// Go back to the theme's own editor font and size.
+    fn font_use_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.font_dialog = None;
+        self.settings.editor_font = None;
+        self.settings.editor_size = None;
+        self.apply_font(cx);
+        self.save_settings();
+        self.close_modal(window, cx);
+    }
+
     pub(crate) fn render_font_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = *cx.theme();
         let Some(d) = &self.font_dialog else {
             return div().into_any_element();
         };
         let family = d.families.get(d.family).cloned().unwrap_or_else(|| theme::SANS.into());
         let size = d.size;
 
-        let list_box = |child: gpui::AnyElement| {
-            div()
-                .h(px(ROW * 9.))
-                .flex_shrink_0()
-                .rounded(px(values::RADIUS_CONTROL))
-                .border_1()
-                .border_color(c(colors::BORDER_CONTROL))
-                .bg(c(colors::BG_APP))
-                .overflow_hidden()
-                .child(child)
+        // A sunken well in classic, a bordered box otherwise.
+        let well = |d: gpui::Div| {
+            let d = d.relative().overflow_hidden().bg(t.editor_bg);
+            if t.classic {
+                t.bevel(d.p(px(2.)), Bevel::Sunken)
+            } else {
+                d.rounded(px(t.radius_control)).border_1().border_color(t.control_border)
+            }
         };
-        let row = |selected: bool| {
+        let list_box = |child: gpui::AnyElement| well(div().h(px(ROW * 9.)).flex_shrink_0().child(child));
+        let row = move |selected: bool| {
             div()
                 .w_full()
                 .h(px(ROW))
@@ -91,8 +105,8 @@ impl Notepad {
                 .flex()
                 .items_center()
                 .truncate()
-                .when(selected, |d| d.bg(c(theme::EDITOR_SELECTION)).text_color(c(colors::TEXT_PRIMARY)))
-                .when(!selected, |d| d.hover(|d| d.bg(ca(colors::BG_CONTROL_ACTIVE, 0.7))))
+                .when(selected, |d| d.bg(t.selection).text_color(t.selected_editor_text().unwrap_or(t.text_strong)))
+                .when(!selected, |d| d.hover(|d| d.bg(t.control_hover.opacity(0.7))))
         };
 
         let families = uniform_list(
@@ -132,10 +146,10 @@ impl Notepad {
         }));
 
         let label = |text: &'static str| {
-            div().text_size(px(values::TYPE_META)).font_weight(FontWeight::MEDIUM).text_color(c(colors::TEXT_MUTED)).child(text)
+            div().text_size(px(t.type_meta)).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child(text)
         };
 
-        dialog::panel("font", &self.dialog_focus, 460., "Font")
+        dialog::panel(&t, "font", &self.dialog_focus, 460., "Font")
             .child(
                 div()
                     .flex()
@@ -145,30 +159,32 @@ impl Notepad {
             )
             .child(div().pt(px(6.)).child(label("Preview")))
             .child(
-                div()
+                well(div())
                     .h(px(72.))
                     .px(px(12.))
                     .flex()
                     .items_center()
-                    .overflow_hidden()
-                    .rounded(px(values::RADIUS_CONTROL))
-                    .border_1()
-                    .border_color(c(colors::BORDER_CONTROL))
-                    .bg(c(colors::BG_APP))
                     .font_family(family)
                     .text_size(px(size))
-                    .text_color(c(colors::TEXT_BODY))
+                    .text_color(t.text)
                     .whitespace_nowrap()
                     .child("The quick brown fox jumps over the lazy dog"),
             )
             .child(
                 dialog::footer()
                     .child(
-                        dialog::button("font-ok", "OK", true)
+                        dialog::button(&t, "font-theme", "Use Theme Font", false)
+                            .on_click(cx.listener(|app, _, window, cx| app.font_use_theme(window, cx))),
+                    )
+                    // A spacer, not an auto margin: under justify_end, taffy adds the
+                    // free space twice and pushes the row past the panel.
+                    .child(div().flex_1())
+                    .child(
+                        dialog::button(&t, "font-ok", "OK", true)
                             .on_click(cx.listener(|app, _, window, cx| app.font_apply(window, cx))),
                     )
                     .child(
-                        dialog::button("font-cancel", "Cancel", false)
+                        dialog::button(&t, "font-cancel", "Cancel", false)
                             .on_click(cx.listener(|app, _, window, cx| app.close_modal(window, cx))),
                     ),
             )

@@ -152,6 +152,19 @@
   .entry time { display: block; font-size: 11px; color: var(--text-fainter); margin-top: 1px; font-variant-numeric: tabular-nums; }
   .splitter { background: var(--border-default); cursor: col-resize; }
 
+  .editing-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .markdown-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 7px;
+    background: var(--bg-toolbar); border-bottom: 1px solid var(--border-default); }
+  .markdown-toolbar button { border: 1px solid transparent; border-radius: 3px; padding: 3px 6px;
+    background: transparent; color: var(--text-body); font: 12px var(--sans); }
+  .markdown-toolbar button:hover, .markdown-toolbar button[aria-pressed="true"] {
+    background: var(--indigo-sidebar-active); border-color: var(--border-default); }
+  .markdown-toolbar .separator { width: 1px; height: 16px; background: var(--border-default); }
+  .visual-sample { overflow: auto; }
+  .visual-sample h1 { font-size: 26px; margin: 0 0 9px; color: var(--text-primary); }
+  .visual-sample ul { margin: 6px 0 12px; padding-left: 20px; }
+  .visual-sample p { margin: 6px 0; }
+
   .editor {
     width: 100%; height: 100%; resize: none; border: 0; outline: 0;
     padding: 14px 18px;
@@ -214,12 +227,28 @@
       <div class="list" id="list"></div>
     </aside>
     <div class="splitter"></div>
-    <textarea class="editor" id="editor" spellcheck="false" aria-label="Note text"></textarea>
+    <section class="editing-pane" aria-label="Markdown editor mockup">
+      <div class="markdown-toolbar" aria-label="Markdown toolbar">
+        <button id="visualMode" aria-pressed="true">Visual</button>
+        <button id="sourceMode" aria-pressed="false">Source</button>
+        <span class="separator" aria-hidden="true"></span>
+        <button title="Bold" aria-label="Bold"><b>B</b></button>
+        <button title="Italic" aria-label="Italic"><i>I</i></button>
+        <button title="Heading 1">H1</button>
+        <button title="Bulleted list">List</button>
+        <button title="Task list">Tasks</button>
+        <button title="Insert or edit link">Link</button>
+        <button title="More Markdown tools">More</button>
+      </div>
+      <div class="editor visual-sample" id="visual" aria-label="Visual layout sample"></div>
+      <textarea class="editor" id="editor" spellcheck="false" aria-label="Markdown source" hidden></textarea>
+    </section>
   </div>
 
   <footer class="statusbar">
     <div class="grow"><span class="dot" id="dot"></span><span id="saveState">Saved · edited 09:42</span></div>
     <div class="sep" id="pos">Ln 1, Col 1</div>
+    <div class="sep" id="mode">Visual</div>
     <div class="sep">UTF-8</div>
     <div class="sep">100%</div>
   </footer>
@@ -229,7 +258,7 @@
 
 <script>
 const notes = [
-  { day: "Today", time: "09:41", text: "Grocery list\n- oat milk\n- coffee beans\n- lemons\n- sourdough\n- parmesan\n\nAsk Sam if we still need foil." },
+  { day: "Today", time: "09:41", text: "# Grocery list\n\n- oat milk\n- coffee beans\n- lemons\n- sourdough\n- parmesan\n\nAsk Sam if we still need foil." },
   { day: "Today", time: "08:15", text: "Standup notes\nY: finished the store reconcile tests\nT: autosave debounce + status bar\nB: none" },
   { day: "Yesterday", time: "Thu 3 Dec, 21:02", text: "Gift ideas\n- film camera strap\n- the blue mug from the market\n- concert tickets?" },
   { day: "Yesterday", time: "Thu 3 Dec, 14:30", text: "Notepad2 menu list\nFile  Edit  Format  View  Help\nF5 inserts the time, like the old one." },
@@ -244,7 +273,7 @@ const pos = document.getElementById("pos");
 const saveState = document.getElementById("saveState");
 const dot = document.getElementById("dot");
 
-const titleOf = t => (t.split("\n").find(l => l.trim()) || "").trim();
+const titleOf = t => (t.split("\n").find(l => l.trim()) || "").trim().replace(/^#{1,6}\s+/, "");
 
 function render() {
   list.innerHTML = "";
@@ -273,8 +302,35 @@ function select(i) {
   active = i;
   editor.value = notes[i].text;
   titleEl.textContent = titleOf(notes[i].text) || "Untitled";
-  render(); updatePos();
+  render(); updatePos(); renderVisual();
 }
+function renderVisual() {
+  const visual = document.getElementById("visual");
+  visual.replaceChildren();
+  let list;
+  for (const line of editor.value.split("\n")) {
+    if (line.startsWith("- ")) {
+      if (!list) { list = document.createElement("ul"); visual.append(list); }
+      const item = document.createElement("li"); item.textContent = line.slice(2); list.append(item);
+    } else if (line.trim()) {
+      list = undefined;
+      const heading = line.startsWith("# ");
+      const block = document.createElement(heading ? "h1" : "p");
+      block.textContent = heading ? line.slice(2) : line;
+      visual.append(block);
+    } else { list = undefined; }
+  }
+}
+function setMode(source) {
+  document.getElementById("visual").hidden = source;
+  editor.hidden = !source;
+  document.getElementById("visualMode").setAttribute("aria-pressed", !source);
+  document.getElementById("sourceMode").setAttribute("aria-pressed", source);
+  document.getElementById("mode").textContent = source ? "Source" : "Visual";
+  if (source) editor.focus(); else renderVisual();
+}
+document.getElementById("visualMode").onclick = () => setMode(false);
+document.getElementById("sourceMode").onclick = () => setMode(true);
 function updatePos() {
   const before = editor.value.slice(0, editor.selectionStart).split("\n");
   pos.textContent = `Ln ${before.length}, Col ${before[before.length - 1].length + 1}`;
@@ -296,7 +352,7 @@ editor.addEventListener("input", () => {
 document.getElementById("newNote").onclick = () => {
   const now = new Date();
   notes.unshift({ day: "Today", time: `${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}`, text: "" });
-  active = 0; select(0); editor.focus();
+  active = 0; select(0); setMode(true);
 };
 document.addEventListener("keydown", e => {
   if (e.ctrlKey && e.key.toLowerCase() === "n") { e.preventDefault(); document.getElementById("newNote").click(); }

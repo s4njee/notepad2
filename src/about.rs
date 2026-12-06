@@ -5,7 +5,7 @@ use gpui::{Context, div, prelude::*, px};
 use crate::{
     app::{About, Notepad},
     dialog::{self, Modal},
-    theme::{c, colors},
+    theme::ActiveTheme,
 };
 
 impl Notepad {
@@ -14,16 +14,17 @@ impl Notepad {
     }
 
     pub(crate) fn render_about(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = |text: &'static str| div().text_color(c(colors::TEXT_MUTED)).child(text);
-        dialog::panel("about", &self.dialog_focus, 340., "Notepad2")
+        let t = *cx.theme();
+        let muted = |text: &'static str| div().text_color(t.text_muted).child(text);
+        dialog::panel(&t, "about", &self.dialog_focus, 340., "Notepad2")
             .child(muted(concat!("Version ", env!("CARGO_PKG_VERSION"))))
             .child(div().h(px(4.)))
-            .child("A plain-text notepad that keeps every note, timestamped, and saves as you type.")
+            .child("A Markdown notepad that keeps every note timestamped and saves as you type.")
             .child(div().h(px(4.)))
-            .child(muted("Built with GPUI. Blackbird design system."))
+            .child(muted("Built with GPUI. Themes from Blackbird and mkit."))
             .child(muted("Inter typeface by Rasmus Andersson (SIL OFL 1.1)."))
             .child(dialog::footer().child(
-                dialog::button("about-ok", "OK", true)
+                dialog::button(&t, "about-ok", "OK", true)
                     .on_click(cx.listener(|app, _, window, cx| app.close_modal(window, cx))),
             ))
     }

@@ -2,14 +2,14 @@
 //! confirms and Esc cancels whichever is open; the backdrop swallows clicks.
 
 use gpui::{
-    AnyElement, BoxShadow, Context, ElementId, Entity, FocusHandle, FontWeight, KeyBinding,
-    MouseButton, SharedString, Stateful, Window, actions, deferred, div, prelude::*, px,
+    AnyElement, Context, ElementId, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton,
+    SharedString, Stateful, Window, actions, deferred, div, prelude::*, px, svg,
 };
 
 use crate::{
     app::Notepad,
     editor::{Editor, EditorEvent},
-    theme::{self, c, ca, colors, values},
+    theme::{ActiveTheme, Bevel, Theme},
 };
 
 actions!(dialog, [DialogConfirm, DialogCancel, DialogUp, DialogDown]);
@@ -32,6 +32,8 @@ pub enum Modal {
     GoTo,
     Font,
     Rename,
+    Settings,
+    Markdown,
 }
 
 /// A dialog with one text field and a line for its error (Go To, Rename).
@@ -51,6 +53,7 @@ impl FieldDialog {
                     let dialog = match modal {
                         Modal::GoTo => &mut app.go_to,
                         Modal::Rename => &mut app.rename,
+                        Modal::Markdown => &mut app.markdown_field,
                         _ => return,
                     };
                     if dialog.error.take().is_some() {
@@ -88,6 +91,8 @@ impl Notepad {
             Some(Modal::GoTo) => self.go_to_submit(window, cx),
             Some(Modal::Font) => self.font_apply(window, cx),
             Some(Modal::Rename) => self.rename_submit(window, cx),
+            Some(Modal::Markdown) => self.markdown_submit(window, cx),
+            Some(Modal::Settings) => self.close_modal(window, cx),
             None => {}
         }
     }
@@ -97,8 +102,10 @@ impl Notepad {
     }
 
     fn dialog_step(&mut self, step: isize, cx: &mut Context<Self>) {
-        if self.modal == Some(Modal::Font) {
-            self.font_step(step, cx);
+        match self.modal {
+            Some(Modal::Font) => self.font_step(step, cx),
+            Some(Modal::Settings) => self.settings_step(step, cx),
+            _ => {}
         }
     }
 
@@ -110,11 +117,14 @@ impl Notepad {
     }
 
     pub(crate) fn render_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *cx.theme();
         let panel = match self.modal? {
             Modal::About => self.render_about(cx).into_any_element(),
             Modal::GoTo => self.render_go_to(window, cx).into_any_element(),
             Modal::Font => self.render_font_dialog(cx).into_any_element(),
             Modal::Rename => self.render_rename(window, cx).into_any_element(),
+            Modal::Markdown => self.render_markdown_dialog(cx).into_any_element(),
+            Modal::Settings => self.render_settings(cx).into_any_element(),
         };
         Some(
             deferred(
@@ -123,7 +133,7 @@ impl Notepad {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .bg(ca(colors::BG_CANVAS, 0.6))
+                    .bg(t.backdrop)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -136,58 +146,82 @@ impl Notepad {
     }
 }
 
-/// A dialog's panel: focusable, with the Dialog key context and a title.
-pub fn panel(id: &'static str, focus: &FocusHandle, width: f32, title: &'static str) -> Stateful<gpui::Div> {
-    div()
+/// A dialog's panel: focusable, with the Dialog key context and a title. Classic draws
+/// it as a Windows dialog: raised grey frame and a navy caption.
+pub fn panel(t: &Theme, id: &'static str, focus: &FocusHandle, width: f32, title: &'static str) -> Stateful<gpui::Div> {
+    let panel = div()
         .id(id)
         .key_context(KEY_CONTEXT)
         .track_focus(focus)
+        .relative()
         .w(px(width))
-        .p(px(20.))
         .flex()
         .flex_col()
         .gap(px(6.))
-        .bg(c(colors::BG_ELEVATED))
-        .border_1()
-        .border_color(c(colors::BORDER_MENU_DIVIDER))
-        .rounded(px(values::RADIUS_CARD))
-        .shadow(vec![BoxShadow::new(px(0.), px(16.), ca(0x000000, 0.55)).blur_radius(px(32.))])
-        .text_size(px(values::TYPE_CONTROL))
-        .text_color(c(colors::TEXT_BODY))
-        .child(
-            div()
-                .pb(px(6.))
-                .text_size(px(values::TYPE_SETTINGS_TITLE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(colors::TEXT_PRIMARY))
-                .child(title),
-        )
+        .bg(t.panel_bg)
+        .font_family(t.ui_font)
+        .text_size(px(t.type_control))
+        .text_color(t.text);
+    if t.classic {
+        let caption = div()
+            .mx(px(-11.))
+            .mb(px(8.))
+            .h(px(18.))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .bg(t.title_background(true))
+            .text_color(t.title_text)
+            .font_weight(FontWeight::BOLD)
+            .child(title);
+        t.bevel(panel.pt(px(3.)).px(px(14.)).pb(px(14.)).child(caption), Bevel::Window)
+    } else {
+        panel
+            .p(px(20.))
+            .border_1()
+            .border_color(t.divider)
+            .rounded(px(t.radius_card))
+            .shadow(t.drop_shadow(16., 32.))
+            .child(
+                div()
+                    .pb(px(6.))
+                    .text_size(px(t.type_dialog_title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_strong)
+                    .child(title),
+            )
+    }
 }
 
-/// A push button; `primary` is the indigo default button.
-pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<gpui::Div> {
-    div()
+/// A push button; `primary` is the default button (the accent colour, or in classic the
+/// grey button with a black outline).
+pub fn button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<gpui::Div> {
+    let button = div()
         .id(id.into())
-        .h(px(values::HEIGHT_CONTROL))
+        .relative()
+        .h(px(t.height_control))
+        .min_w(px(if t.classic { 75. } else { 0. }))
         .px(px(16.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(values::RADIUS_CONTROL))
-        .font_weight(FontWeight::MEDIUM)
-        .when(primary, |d| {
-            d.bg(c(colors::ACCENT_ALTERNATE_INDIGO))
-                .hover(|d| d.bg(c(theme::INDIGO_HOVER)))
-                .text_color(c(colors::TEXT_ON_ACCENT_LIGHT))
-        })
-        .when(!primary, |d| {
-            d.bg(c(colors::BG_CONTROL))
-                .border_1()
-                .border_color(c(colors::BORDER_CONTROL))
-                .hover(|d| d.bg(c(colors::BG_CONTROL_ACTIVE)))
-                .text_color(c(colors::TEXT_BODY))
-        })
-        .child(label.into())
+        .rounded(px(t.radius_control))
+        .child(label.into());
+    if t.classic {
+        let button = button.bg(t.control_bg).text_color(t.text);
+        let button = t.bevel(if primary { button.p(px(1.)) } else { button }, Bevel::Raised);
+        if primary { button.border_1().border_color(t.focus) } else { button }
+    } else if primary {
+        button.font_weight(FontWeight::MEDIUM).bg(t.accent).hover(|d| d.bg(t.accent_hover)).text_color(t.on_accent)
+    } else {
+        button
+            .font_weight(FontWeight::MEDIUM)
+            .bg(t.control_bg)
+            .border_1()
+            .border_color(t.control_border)
+            .hover(|d| d.bg(t.control_hover))
+            .text_color(t.text)
+    }
 }
 
 /// The row of buttons at the bottom right of a dialog.
@@ -196,20 +230,43 @@ pub fn footer() -> gpui::Div {
 }
 
 /// The line under a field where its error appears; it keeps its height when empty.
-pub fn error_line(error: Option<SharedString>) -> gpui::Div {
-    div()
-        .h(px(16.))
-        .text_size(px(values::TYPE_META))
-        .text_color(c(colors::STATUS_ERROR))
-        .children(error)
+pub fn error_line(t: &Theme, error: Option<SharedString>) -> gpui::Div {
+    div().h(px(16.)).text_size(px(t.type_meta)).text_color(t.danger).children(error)
 }
 
-/// A bordered box around a single-line [`crate::editor::Editor`], lit when focused.
-pub fn field(focused: bool) -> gpui::Div {
-    div()
-        .h(px(values::HEIGHT_CONTROL))
-        .rounded(px(values::RADIUS_CONTROL))
-        .border_1()
-        .border_color(c(if focused { colors::ACCENT_TEXT_INDIGO } else { colors::BORDER_CONTROL }))
-        .overflow_hidden()
+/// A box around a single-line [`crate::editor::Editor`]: lit when focused, or in classic a
+/// sunken white well.
+pub fn field(t: &Theme, focused: bool) -> gpui::Div {
+    let field = div().relative().h(px(t.height_control)).overflow_hidden().bg(t.field_bg);
+    if t.classic {
+        t.bevel(field.p(px(2.)), Bevel::Sunken)
+    } else {
+        field
+            .rounded(px(t.radius_control))
+            .border_1()
+            .border_color(if focused { t.focus } else { t.control_border })
+    }
+}
+
+/// A checkbox with its label; classic draws the sunken white box with a black tick.
+pub fn checkbox(t: &Theme, id: impl Into<ElementId>, label: &'static str, checked: bool) -> Stateful<gpui::Div> {
+    let size = if t.classic { 13. } else { 16. };
+    let box_ = div()
+        .relative()
+        .size(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    let box_ = if t.classic {
+        t.bevel(box_.bg(t.field_bg), Bevel::Sunken)
+            .when(checked, |d| d.child(svg().path("icons/check.svg").size(px(11.)).text_color(t.text)))
+    } else {
+        box_.rounded(px(t.radius_control))
+            .border_1()
+            .border_color(if checked { t.accent } else { t.control_border })
+            .bg(if checked { t.accent } else { t.control_bg })
+            .when(checked, |d| d.child(svg().path("icons/check.svg").size(px(12.)).text_color(t.on_accent)))
+    };
+    div().id(id.into()).flex().items_center().gap(px(8.)).py(px(3.)).child(box_).child(label)
 }

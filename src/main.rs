@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 use gpui::{
     App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, point, px, size,
@@ -45,6 +47,7 @@ fn main() {
 
     gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         assets::load_fonts(cx);
+        notepad2::theme::set_theme(settings.theme, cx);
         cx.bind_keys(editor::key_bindings());
         cx.bind_keys(notepad2::app::key_bindings());
         cx.bind_keys(menu_bar::key_bindings());

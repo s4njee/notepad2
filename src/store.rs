@@ -1,9 +1,10 @@
-//! Notes on disk: one plain UTF-8 `.txt` file per note, plus `index.json` with timestamps.
+//! Notes on disk: one UTF-8 `.md` or legacy `.txt` file per note, plus `index.json` timestamps.
 //!
 //! ```text
-//! <data dir>/notes/<id>.txt
+//! <data dir>/notes/<id>.md   Markdown, or `<id>.txt` for literal notes
+//! <data dir>/assets/<id>/    managed images
 //! <data dir>/index.json      { "version": 1, "notes": [{ "id", "created", "updated" }] }
-//! <data dir>/trash/<id>.txt  a deleted note, and <id>.json its timestamps
+//! <data dir>/trash/<id>.md   a deleted note (`.md` or `.txt`) and its `<id>.json` metadata
 //! ```
 //!
 //! The text file is the source of truth for a note's content and the index for its
@@ -50,15 +51,37 @@ pub struct NoteMeta {
 pub struct Note {
     pub meta: NoteMeta,
     pub text: String,
+    pub format: NoteFormat,
+    pub read_only_reason: Option<String>,
+    markdown_title: String,
     /// Bumped on every edit.
     pub revision: u64,
     /// The revision last written to disk.
     pub saved_revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteFormat {
+    Text,
+    #[default]
+    Markdown,
+}
+
+impl NoteFormat {
+    pub fn extension(self) -> &'static str {
+        match self { Self::Text => "txt", Self::Markdown => "md" }
+    }
+}
+
 impl Note {
     pub fn title(&self) -> &str {
-        title_of(&self.text)
+        match self.format { NoteFormat::Text => title_of(&self.text), NoteFormat::Markdown => &self.markdown_title }
+    }
+
+    fn new(meta: NoteMeta, text: String, format: NoteFormat) -> Self {
+        let markdown_title = if format == NoteFormat::Markdown { crate::markdown::title(&text) } else { String::new() };
+        Self { meta, text, format, read_only_reason: None, markdown_title, revision: 0, saved_revision: 0 }
     }
 
     pub fn is_blank(&self) -> bool {
@@ -104,6 +127,11 @@ pub fn decode_text(bytes: &[u8]) -> Result<String, &'static str> {
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+pub fn decode_markdown(bytes: &[u8]) -> Result<String, &'static str> {
+    if bytes[..bytes.len().min(8192)].contains(&0) { return Err("it doesn't look like a text file"); }
+    String::from_utf8(bytes.to_vec()).map_err(|_| "Markdown must be valid UTF-8")
+}
+
 /// A file name for exporting a note titled `title`: safe on any file system, `.txt`.
 pub fn export_file_name(title: &str) -> String {
     let cleaned: String = title
@@ -124,6 +152,7 @@ pub fn export_file_name(title: &str) -> String {
 pub struct Trashed {
     pub meta: NoteMeta,
     pub text: String,
+    pub format: NoteFormat,
 }
 
 #[derive(Serialize)]
@@ -131,12 +160,13 @@ struct TrashMeta<'a> {
     #[serde(flatten)]
     meta: &'a NoteMeta,
     deleted: Timestamp,
+    format: NoteFormat,
 }
 
 impl Trashed {
     /// The trash's `<id>.json`: the note's timestamps and when it was deleted.
     pub fn meta_json(&self, deleted: Timestamp) -> String {
-        serde_json::to_string_pretty(&TrashMeta { meta: &self.meta, deleted }).expect("meta serializes")
+        serde_json::to_string_pretty(&TrashMeta { meta: &self.meta, deleted, format: self.format }).expect("meta serializes")
     }
 }
 
@@ -211,15 +241,21 @@ impl Store {
         let mut notes = Vec::new();
         for entry in fs::read_dir(dir.join("notes"))? {
             let path = entry?.path();
-            if path.extension().is_none_or(|ext| ext != "txt") {
-                continue;
-            }
+            let format = match path.extension().and_then(|e| e.to_str()) {
+                Some("txt") => NoteFormat::Text,
+                Some("md") => NoteFormat::Markdown,
+                _ => continue,
+            };
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             if !NoteId::is_valid(stem) {
                 continue;
             }
             let id = NoteId(stem.to_owned());
+            let other = path.with_extension(if format == NoteFormat::Text { "md" } else { "txt" });
+            let collision = other.is_file();
+            if collision && format == NoteFormat::Markdown { continue; }
             let bytes = fs::read(&path)?;
+            let invalid = format == NoteFormat::Markdown && std::str::from_utf8(&bytes).is_err();
             let text = String::from_utf8(bytes)
                 .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
             let meta = match index.iter().find(|m| m.id == id) {
@@ -233,7 +269,13 @@ impl Store {
                     NoteMeta { id, created: created.unwrap_or(updated), updated }
                 }
             };
-            notes.push(Note { meta, text, revision: 0, saved_revision: 0 });
+            let mut note = Note::new(meta, text, format);
+            if collision {
+                note.read_only_reason = Some(format!("Read-only: another note has the same ID. Import {} as a new note, then move the original out of notes/.", other.display()));
+            } else if invalid {
+                note.read_only_reason = Some("Read-only: this Markdown file is not valid UTF-8. The original file has not been modified.".into());
+            }
+            notes.push(note);
         }
         let mut store = Store { dir, notes };
         store.sort();
@@ -243,6 +285,8 @@ impl Store {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    pub fn asset_dir(&self, id: &NoteId) -> PathBuf { self.dir.join("assets").join(&id.0) }
 
     /// Newest created first.
     pub fn notes(&self) -> &[Note] {
@@ -263,12 +307,16 @@ impl Store {
 
     /// A new, empty note. It reaches the disk only once it has text.
     pub fn create(&mut self, now: Timestamp) -> NoteId {
+        self.create_as(now, NoteFormat::Markdown)
+    }
+
+    pub fn create_as(&mut self, now: Timestamp, format: NoteFormat) -> NoteId {
         let mut id = NoteId::new(now);
-        while self.get(&id).is_some() {
+        while self.get(&id).is_some() || [NoteFormat::Text, NoteFormat::Markdown].iter().any(|&f| self.path_for(&id, f).exists() || self.trash_paths_for(&id, f).0.exists()) {
             id = NoteId::new(now);
         }
         let meta = NoteMeta { id: id.clone(), created: now, updated: now };
-        self.notes.push(Note { meta, text: String::new(), revision: 0, saved_revision: 0 });
+        self.notes.push(Note::new(meta, String::new(), format));
         self.sort();
         id
     }
@@ -276,10 +324,11 @@ impl Store {
     /// Replace a note's text. Returns false when the text didn't change.
     pub fn set_text(&mut self, id: &NoteId, text: &str, now: Timestamp) -> bool {
         let Some(note) = self.get_mut(id) else { return false };
-        if note.text == text {
+        if note.text == text || note.read_only_reason.is_some() {
             return false;
         }
         note.text = text.to_owned();
+        if note.format == NoteFormat::Markdown { note.markdown_title = crate::markdown::title(text); }
         note.meta.updated = now;
         note.revision += 1;
         true
@@ -289,6 +338,7 @@ impl Store {
     /// removed by the [`SaveJob`] the caller sends next, or was never written.
     pub fn forget(&mut self, id: &NoteId) -> Option<Note> {
         let ix = self.position(id)?;
+        if self.notes[ix].read_only_reason.is_some() { return None; }
         Some(self.notes.remove(ix))
     }
 
@@ -296,37 +346,57 @@ impl Store {
     /// then sends [`Store::save_job`] for the id, which removes the note's file.
     pub fn trash(&mut self, id: &NoteId) -> Option<Trashed> {
         let note = self.forget(id)?;
-        Some(Trashed { meta: note.meta, text: note.text })
+        Some(Trashed { meta: note.meta, text: note.text, format: note.format })
+    }
+
+    pub fn trash_copy(&self, id: &NoteId) -> Option<Trashed> {
+        let note = self.get(id)?;
+        if note.read_only_reason.is_some() || note.is_blank() { return None; }
+        Some(Trashed { meta: note.meta.clone(), text: note.text.clone(), format: note.format })
     }
 
     /// The trash copy of a note: its text and its metadata.
     pub fn trash_paths(&self, id: &NoteId) -> (PathBuf, PathBuf) {
+        self.trash_paths_for(id, self.get(id).map_or_else(NoteFormat::default, |n| n.format))
+    }
+
+    pub fn trash_paths_for(&self, id: &NoteId, format: NoteFormat) -> (PathBuf, PathBuf) {
         let trash = self.dir.join("trash");
-        (trash.join(format!("{}.txt", id.0)), trash.join(format!("{}.json", id.0)))
+        (trash.join(format!("{}.{}", id.0, format.extension())), trash.join(format!("{}.json", id.0)))
     }
 
     /// Put a trashed note back. It comes back unsaved, so the next save rewrites it.
     pub fn restore(&mut self, trashed: Trashed) -> NoteId {
         let id = trashed.meta.id.clone();
         if self.get(&id).is_none() {
-            self.notes.push(Note { meta: trashed.meta, text: trashed.text, revision: 1, saved_revision: 0 });
+            let mut note = Note::new(trashed.meta, trashed.text, trashed.format);
+            note.revision = 1;
+            self.notes.push(note);
             self.sort();
         }
         id
     }
 
     pub fn note_path(&self, id: &NoteId) -> PathBuf {
-        self.dir.join("notes").join(format!("{}.txt", id.0))
+        self.path_for(id, self.get(id).map_or_else(NoteFormat::default, |n| n.format))
+    }
+
+    pub fn path_for(&self, id: &NoteId, format: NoteFormat) -> PathBuf {
+        self.dir.join("notes").join(format!("{}.{}", id.0, format.extension()))
     }
 
     /// The job that brings note `id` up to date on disk. For a note that is no longer in
     /// the store (forgotten), the job removes its file.
     pub fn save_job(&self, id: &NoteId) -> SaveJob {
+        self.save_job_for(id, self.get(id).map_or_else(NoteFormat::default, |n| n.format))
+    }
+
+    pub fn save_job_for(&self, id: &NoteId, format: NoteFormat) -> SaveJob {
         let note = self.get(id);
         SaveJob {
             id: id.clone(),
             revision: note.map_or(0, |n| n.revision),
-            path: self.note_path(id),
+            path: self.path_for(id, format),
             text: note.filter(|n| !n.is_blank()).map(|n| n.text.clone()),
             index_path: self.dir.join("index.json"),
             index_json: self.index_json(),
@@ -341,8 +411,12 @@ impl Store {
 
     /// Notes that have text: the ones that exist on disk.
     fn index_json(&self) -> String {
+        self.index_json_without(None)
+    }
+
+    pub fn index_json_without(&self, excluding: Option<&NoteId>) -> String {
         let mut notes: Vec<NoteMeta> =
-            self.notes.iter().filter(|n| !n.is_blank()).map(|n| n.meta.clone()).collect();
+            self.notes.iter().filter(|n| Some(&n.meta.id) != excluding && (!n.is_blank() || n.read_only_reason.is_some())).map(|n| n.meta.clone()).collect();
         notes.sort_by(|a, b| a.id.cmp(&b.id));
         serde_json::to_string_pretty(&Index { version: 1, notes }).expect("index serializes")
     }
@@ -357,21 +431,20 @@ impl Store {
 /// Write `bytes` to `path` so that a crash leaves either the old file or the new one:
 /// write a temporary file beside it, fsync, then rename over the original.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut file = fs::File::create(&tmp)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".notepad2-{:016x}.tmp", fastrand::u64(..)));
+    let file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| -> io::Result<()> {
+        let mut file = file;
         file.write_all(bytes)?;
         file.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+        drop(file);
+        fs::rename(&tmp, path)?;
+        if let Ok(dir) = fs::File::open(parent) { let _ = dir.sync_all(); }
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
 }
 
 /// The sidebar's day headings.
@@ -564,13 +637,13 @@ mod tests {
         save(&mut store, &lost);
         fs::remove_file(store.note_path(&lost)).unwrap();
         fs::write(dir.path().join("notes/dropped-in.txt"), "by hand").unwrap();
-        fs::write(dir.path().join("notes/ignored.md"), "not a note").unwrap();
+        fs::write(dir.path().join("notes/markdown.md"), "# Markdown note").unwrap();
         fs::write(dir.path().join("notes/bad name!.txt"), "unsafe id").unwrap();
 
         let store = Store::open(dir.path()).unwrap();
         let mut ids: Vec<&str> = store.notes().iter().map(|n| n.meta.id.0.as_str()).collect();
         ids.sort();
-        assert_eq!(ids, vec![kept.0.as_str(), "dropped-in"]);
+        assert_eq!(ids, vec![kept.0.as_str(), "dropped-in", "markdown"]);
     }
 
     #[test]
@@ -593,6 +666,39 @@ mod tests {
         fs::write(dir.path().join("notes/a.txt"), b"caf\xe9").unwrap();
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.notes()[0].text, "caf\u{fffd}");
+    }
+
+    #[test]
+    fn a_collision_is_read_only_and_never_claims_the_markdown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("same.txt"), "# Legacy literal\r\n").unwrap();
+        fs::write(notes.join("same.md"), "# Keep this Markdown\r\n").unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let id = NoteId("same".into());
+        let note = s.get(&id).unwrap();
+        assert_eq!(note.format, NoteFormat::Text);
+        assert_eq!(note.title(), "# Legacy literal");
+        assert!(note.read_only_reason.is_some());
+        assert!(!s.set_text(&id, "no", Timestamp::now()));
+        assert!(s.forget(&id).is_none());
+        assert_eq!(fs::read(notes.join("same.md")).unwrap(), b"# Keep this Markdown\r\n");
+    }
+
+    #[test]
+    fn markdown_import_and_store_keep_bom_and_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let id = s.create(Timestamp::now());
+        let raw = b"\xef\xbb\xbf# Title\r\n\r\n**content**\r\n";
+        let text = decode_markdown(raw).unwrap();
+        s.set_text(&id, &text, Timestamp::now());
+        save(&mut s, &id);
+        assert_eq!(s.note_path(&id).extension().unwrap(), "md");
+        assert_eq!(fs::read(s.note_path(&id)).unwrap(), raw);
+        assert_eq!(Store::open(dir.path()).unwrap().get(&id).unwrap().text, text);
+        assert!(decode_markdown(b"caf\xe9").is_err());
     }
 
     #[test]

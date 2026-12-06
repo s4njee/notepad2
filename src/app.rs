@@ -15,10 +15,12 @@ use crate::{
     editor::{DocState, Editor, EditorEvent},
     find::FindBar,
     font_dialog::FontDialog,
+    markdown::Mode,
+    markdown_toolbar::{MarkdownField, Toolbar},
     menu_bar::{ContextKind, MenuState},
     settings::{self, SavedWindow, Settings},
-    store::{NoteId, Store, Trashed},
-    theme::{self, c, colors},
+    store::{NoteFormat, NoteId, Store, Trashed},
+    theme::{ActiveTheme, Bevel},
     writer::{Saved, Writer},
 };
 
@@ -43,10 +45,13 @@ actions!(
         ZoomOut,
         ZoomReset,
         ImportNote,
+        ImportWithImages,
         ExportNote,
+        ExportPlainText,
         RenameNote,
         DeleteNote,
         UndoDelete,
+        OpenSettings,
     ]
 );
 
@@ -60,7 +65,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-pagedown", NextNote, ctx),
         KeyBinding::new("ctrl-shift-tab", PrevNote, ctx),
         KeyBinding::new("ctrl-pageup", PrevNote, ctx),
-        KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
+        KeyBinding::new("ctrl-shift-b", ToggleSidebar, ctx),
+        KeyBinding::new("f6", crate::markdown_toolbar::FocusToolbar, ctx),
         KeyBinding::new("f5", InsertTimeDate, ctx),
         KeyBinding::new("ctrl-q", Quit, ctx),
         KeyBinding::new("ctrl-f", Find, ctx),
@@ -75,6 +81,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-o", ImportNote, ctx),
         KeyBinding::new("ctrl-shift-s", ExportNote, ctx),
         KeyBinding::new("f2", RenameNote, ctx),
+        KeyBinding::new("ctrl-,", OpenSettings, ctx),
     ]
 }
 
@@ -116,6 +123,9 @@ pub struct Notepad {
     pub(crate) find: FindBar,
     pub(crate) go_to: FieldDialog,
     pub(crate) rename: FieldDialog,
+    pub(crate) markdown_field: FieldDialog,
+    pub(crate) markdown_input: Option<MarkdownField>,
+    pub(crate) toolbar: Toolbar,
     pub(crate) font_dialog: Option<FontDialog>,
     /// Notes deleted this session, last on top, with their editing state (Undo Delete).
     pub(crate) trash: Vec<(Trashed, DocState)>,
@@ -144,14 +154,20 @@ impl Notepad {
         };
         let editor = cx.new(Editor::new);
         let text = store.get(&current).map(|n| n.text.clone()).unwrap_or_default();
+        let t = *cx.theme();
         editor.update(cx, |e, cx| {
             e.swap_doc(DocState::new(text), cx);
+            if let Some(n) = store.get(&current) {
+                let md = n.format == NoteFormat::Markdown;
+                e.configure_note(md.then_some(settings.markdown_mode), n.read_only_reason.is_some(), md.then(|| store.asset_dir(&current)), cx);
+            }
             e.set_wrap(settings.word_wrap, cx);
-            e.set_font(settings.font_family.clone(), px(settings.editor_px()), cx);
+            e.set_font(settings.editor_family(&t), px(settings.editor_px(&t)), cx);
         });
         let find = FindBar::new(cx);
         let (go_to, go_to_sub) = FieldDialog::new("Line number", Modal::GoTo, window, cx);
         let (rename, rename_sub) = FieldDialog::new("Name", Modal::Rename, window, cx);
+        let (markdown_field, markdown_sub) = FieldDialog::new("", Modal::Markdown, window, cx);
 
         let (writer, saved) = Writer::spawn();
         let saved = cx.spawn(async move |this, cx| {
@@ -163,7 +179,13 @@ impl Notepad {
         });
 
         let subscriptions = vec![
-            cx.subscribe(&editor, |app, _, event: &EditorEvent, cx| app.on_editor_event(*event, cx)),
+            cx.subscribe_in(&editor, window, |app, _, event: &EditorEvent, window, cx| {
+                if let EditorEvent::TabOut { .. } = event {
+                    window.focus(&app.toolbar.focus, cx);
+                } else {
+                    app.on_editor_event(*event, cx);
+                }
+            }),
             cx.subscribe_in(&find.query, window, |app, field, event: &EditorEvent, window, cx| {
                 app.on_find_field_event(field, *event, window, cx)
             }),
@@ -172,6 +194,7 @@ impl Notepad {
             }),
             go_to_sub,
             rename_sub,
+            markdown_sub,
             cx.observe_window_bounds(window, |app, window, _| app.track_window(window)),
             cx.observe_window_activation(window, |app, window, cx| {
                 if !window.is_window_active() {
@@ -201,6 +224,9 @@ impl Notepad {
             find,
             go_to,
             rename,
+            markdown_field,
+            markdown_input: None,
+            toolbar: Toolbar::new(cx),
             font_dialog: None,
             trash: Vec::new(),
             notice: None,
@@ -264,8 +290,11 @@ impl Notepad {
 
     /// Save any pending edit to the current note right away (switching notes, losing
     /// focus, quitting).
-    pub fn flush(&mut self, _: &mut Context<Self>) {
-        if self.debounce.take().is_some() {
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.finish_composition(cx));
+        let latest = self.editor.read(cx).text();
+        let updated = self.store.set_text(&self.current, latest, Timestamp::now());
+        if self.debounce.take().is_some() || updated || self.store.get(&self.current).is_some_and(|n| n.is_dirty()) {
             let id = self.current.clone();
             self.save_now(&id);
         }
@@ -328,6 +357,7 @@ impl Notepad {
 
     /// Bring the status bar, find matches and focus up to date with a newly opened note.
     pub(crate) fn after_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.configure_current(cx);
         self.status = match self.store.get(&self.current) {
             Some(n) if n.is_dirty() => SaveStatus::Saving,
             Some(n) if !n.is_blank() => SaveStatus::Saved(n.meta.updated),
@@ -342,6 +372,7 @@ impl Notepad {
 
     /// Once the window is up: stamp a `.LOG` note and put the caret in the editor.
     pub fn on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.configure_current(cx);
         self.stamp_log(cx);
         self.focus_editor(window, cx);
     }
@@ -353,9 +384,10 @@ impl Notepad {
     /// Put away the note being left: a blank one is discarded (and its file, if it had
     /// one, removed); any other keeps its editing state for when it's opened again.
     fn leave(&mut self, id: NoteId, doc: DocState) {
-        if self.store.get(&id).is_some_and(|n| n.is_blank()) {
-            self.store.forget(&id);
-            self.save_now(&id);
+        if self.store.get(&id).is_some_and(|n| n.is_blank() && n.read_only_reason.is_none()) {
+            if let Some(note) = self.store.forget(&id) {
+                self.writer.save(self.store.save_job_for(&id, note.format));
+            }
         } else {
             self.docs.insert(id, doc);
         }
@@ -363,7 +395,7 @@ impl Notepad {
 
     pub fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Already on an empty note: just go to it rather than piling up blank ones.
-        if self.store.get(&self.current).is_some_and(|n| n.is_blank()) {
+        if self.store.get(&self.current).is_some_and(|n| n.is_blank() && n.format == NoteFormat::Markdown && n.read_only_reason.is_none()) {
             self.focus_editor(window, cx);
             return;
         }
@@ -387,6 +419,26 @@ impl Notepad {
         window.focus(&self.editor.focus_handle(cx), cx);
     }
 
+    fn configure_current(&mut self, cx: &mut Context<Self>) {
+        self.toolbar.expanded = false;
+        if let Some(note) = self.store.get(&self.current) {
+            let md = note.format == NoteFormat::Markdown;
+            let attachments = md.then(|| self.store.asset_dir(&self.current));
+            self.editor.update(cx, |e, cx| e.configure_note(md.then_some(self.settings.markdown_mode), note.read_only_reason.is_some(), attachments, cx));
+        }
+    }
+
+    pub(crate) fn change_markdown_mode(&mut self, mode: Mode, persist: bool, cx: &mut Context<Self>) {
+        if self.editor.read(cx).mode().is_none() { return; }
+        self.editor.update(cx, |e, cx| e.set_mode(Some(mode), cx));
+        if persist {
+            self.settings.markdown_mode = mode;
+            self.save_settings();
+        }
+        self.refresh_matches(cx);
+        cx.notify();
+    }
+
     // --- Settings ------------------------------------------------------------------------
 
     /// Queue settings.json for writing (behind any note saves).
@@ -395,7 +447,8 @@ impl Notepad {
     }
 
     pub(crate) fn apply_font(&mut self, cx: &mut Context<Self>) {
-        let (family, size) = (self.settings.font_family.clone(), px(self.settings.editor_px()));
+        let t = *cx.theme();
+        let (family, size) = (self.settings.editor_family(&t), px(self.settings.editor_px(&t)));
         self.editor.update(cx, |e, cx| e.set_font(family, size, cx));
     }
 
@@ -443,9 +496,8 @@ impl Notepad {
         self.remember_window(window);
         self.flush(cx);
         let id = self.current.clone();
-        if self.store.get(&id).is_some_and(|n| n.is_blank()) {
-            self.store.forget(&id);
-            self.save_now(&id);
+        if self.store.get(&id).is_some_and(|n| n.is_blank()) && let Some(note) = self.store.forget(&id) {
+            self.writer.save(self.store.save_job_for(&id, note.format));
         }
         if !self.writer.flush(Duration::from_secs(3)) {
             tracing::warn!("some notes may not have been saved before quitting");
@@ -466,19 +518,19 @@ impl Notepad {
         self.step(-1, window, cx);
     }
 
-    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.settings.sidebar_visible = !self.settings.sidebar_visible;
         self.save_settings();
         cx.notify();
     }
 
-    fn toggle_status_bar(&mut self, _: &ToggleStatusBar, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_status_bar(&mut self, _: &ToggleStatusBar, _: &mut Window, cx: &mut Context<Self>) {
         self.settings.status_bar_visible = !self.settings.status_bar_visible;
         self.save_settings();
         cx.notify();
     }
 
-    fn toggle_word_wrap(&mut self, _: &ToggleWordWrap, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_word_wrap(&mut self, _: &ToggleWordWrap, _: &mut Window, cx: &mut Context<Self>) {
         self.settings.word_wrap = !self.settings.word_wrap;
         let wrap = self.settings.word_wrap;
         self.editor.update(cx, |e, cx| e.set_wrap(wrap, cx));
@@ -567,25 +619,30 @@ impl Render for Notepad {
             .on_action(cx.listener(Self::toggle_word_wrap))
             .on_action(cx.listener(Self::go_to_action))
             .on_action(cx.listener(Self::choose_font))
+            .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(|app, _: &ZoomIn, _, cx| app.zoom(1, cx)))
             .on_action(cx.listener(|app, _: &ZoomOut, _, cx| app.zoom(-1, cx)))
             .on_action(cx.listener(|app, _: &ZoomReset, _, cx| app.zoom(0, cx)));
         let root = self.find_handlers(root, cx);
         let root = self.note_handlers(root, cx);
+        let root = self.markdown_handlers(root, cx);
         let root = self.dialog_handlers(root, cx);
         let find_bar = self.find.open.then(|| self.render_find_bar(window, cx));
         let modal = self.render_modal(window, cx);
         let context_menu = self.render_context_menu(cx);
         let dragging = self.sidebar_drag.is_some();
+        let t = *cx.theme();
+        let md_toolbar = self.editor.read(cx).mode().is_some().then(|| self.render_markdown_toolbar(window, cx));
+        let read_only = self.store.get(&self.current).and_then(|n| n.read_only_reason.clone());
         let content = self
             .menu_openers(root, cx)
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(c(colors::BG_APP))
-            .font_family(theme::SANS)
-            .text_color(c(colors::TEXT_BODY))
+            .bg(if t.classic { t.chrome_bg } else { t.editor_bg })
+            .font_family(t.ui_font)
+            .text_color(t.text)
             .on_mouse_move(cx.listener(Self::drag_sidebar))
             .on_mouse_up(MouseButton::Left, cx.listener(|app, _, _, cx| app.end_sidebar_drag(cx)))
             .when(dragging, |d| d.cursor_col_resize())
@@ -600,7 +657,8 @@ impl Render for Notepad {
                         row.child(self.render_sidebar(cx)).child(
                             // The border, with a grip for resizing over the sidebar's edge
                             // (the editor, drawn later, would cover anything to its right).
-                            div().relative().w(px(1.)).h_full().bg(c(colors::BORDER_DEFAULT)).child(
+                            // Classic has no line: the sidebar's face meets the sunken page.
+                            div().relative().w(px(1.)).h_full().bg(if t.classic { t.chrome_bg } else { t.border }).child(
                                 div()
                                     .id("sidebar-splitter")
                                     .absolute()
@@ -613,26 +671,161 @@ impl Render for Notepad {
                             ),
                         )
                     })
-                    .child(
+                    .child(t.bevel(
                         div()
                             .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|app, event: &MouseDownEvent, window, cx| {
+                            .flex()
+                            .flex_col()
+                            // Classic: Notepad's edit control, sunken into the window.
+                            .when(t.classic, |d| d.p(px(2.)))
+                            .children(md_toolbar)
+                            .children(read_only.map(|message| div().px(px(8.)).py(px(4.)).text_size(px(t.type_meta)).text_color(t.danger).child(message)))
+                            .child(div().relative().flex_1().min_h_0().min_w_0()
+                                .on_mouse_down(MouseButton::Right, cx.listener(|app, event: &MouseDownEvent, window, cx| {
                                     app.open_context_menu(ContextKind::Editor, event.position, window, cx)
-                                }),
-                            )
-                            .child(self.editor.clone())
-                            .children(find_bar),
-                    ),
+                                }))
+                                .child(self.editor.clone()).children(find_bar)),
+                        Bevel::Sunken,
+                    )),
             )
-            .when(self.settings.status_bar_visible, |d| d.child(self.render_status_bar()))
+            .when(self.settings.status_bar_visible, |d| d.child(self.render_status_bar(cx)))
             .children(context_menu)
             .children(modal)
             .into_any_element();
-        self.render_frame(content, window)
+        self.render_frame(content, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod markdown_integration_tests {
+    use super::*;
+    use gpui::EntityInputHandler;
+    use crate::{editor, markdown::Mark, markdown_toolbar::{Command, MarkdownCommand}};
+
+    #[gpui::test]
+    fn toolbar_source_undo_and_autosave_share_one_document(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking(); // this test intentionally exercises the real disk writer
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let id = store.create(Timestamp::now());
+        store.set_text(&id, "# Title\n\nEdit me", Timestamp::now());
+        store.save_job(&id).run().unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| Notepad::new(store, Settings::default(), window, cx));
+        cx.update(|window, cx| app.update(cx, |app, cx| {
+            app.on_open(window, cx);
+            app.editor.update(cx, |e, cx| e.select_range(9..13, cx));
+        }));
+        cx.dispatch_action(MarkdownCommand(Command::Mark(Mark::Bold)));
+        cx.update(|_, cx| app.update(cx, |app, cx| {
+            assert_eq!(app.editor.read(cx).text(), "# Title\n\n**Edit** me");
+            assert_eq!(app.editor.read(cx).selected_plain(), "Edit");
+            assert_eq!(app.editor.read(cx).projection().unwrap().display, "Title\n\nEdit me");
+        }));
+        cx.dispatch_action(MarkdownCommand(Command::Mode(Mode::Source)));
+        cx.update(|_, cx| app.update(cx, |app, cx| {
+            assert_eq!(app.editor.read(cx).mode(), Some(Mode::Source));
+            assert_eq!(app.editor.read(cx).selection(), 11..15);
+            assert_eq!(app.store.get(&id).unwrap().revision, 2, "mode switch is not an edit");
+        }));
+        cx.dispatch_action(editor::Undo);
+        cx.dispatch_action(editor::Redo);
+        cx.dispatch_action(MarkdownCommand(Command::Mode(Mode::Visual)));
+        cx.update(|_, cx| app.update(cx, |app, cx| {
+            assert_eq!(app.editor.read(cx).selected_plain(), "Edit");
+            app.flush(cx);
+            assert!(app.writer.flush(Duration::from_secs(3)));
+        }));
+        assert_eq!(Store::open(dir.path()).unwrap().get(&id).unwrap().text, "# Title\n\n**Edit** me");
+    }
+
+    #[gpui::test]
+    fn ime_marked_text_is_not_persisted_until_commit(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| Notepad::new(store, Settings::default(), window, cx));
+        cx.update(|window, cx| app.update(cx, |app, cx| {
+            app.on_open(window, cx);
+            app.editor.update(cx, |e, cx| e.replace_and_mark_text_in_range(None, "👩‍💻e\u{301}", None, window, cx));
+        }));
+        cx.update(|window, cx| app.update(cx, |app, cx| {
+            assert_eq!(app.store.get(&app.current).unwrap().text, "");
+            app.editor.update(cx, |e, cx| {
+                assert!(e.marked_text_range(window, cx).is_some());
+                e.replace_text_in_range(None, "日本語", window, cx);
+            });
+        }));
+        cx.update(|_, cx| app.update(cx, |app, _| assert_eq!(app.store.get(&app.current).unwrap().text, "日本語")));
+        cx.dispatch_action(editor::Undo);
+        cx.update(|_, cx| app.update(cx, |app, cx| assert_eq!(app.editor.read(cx).text(), "")));
+    }
+
+    #[gpui::test]
+    fn typing_at_the_visual_start_keeps_the_heading_marker(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let id = store.create(Timestamp::now());
+        store.set_text(&id, "# Heading", Timestamp::now());
+        let (app, cx) = cx.add_window_view(|window, cx| Notepad::new(store, Settings::default(), window, cx));
+        cx.update(|window, cx| app.update(cx, |app, cx| {
+            app.on_open(window, cx);
+            app.editor.update(cx, |e, cx| e.replace_text_in_range(None, "New ", window, cx));
+        }));
+        cx.update(|_, cx| app.update(cx, |app, cx| {
+            assert_eq!(app.editor.read(cx).text(), "# New Heading");
+            assert_eq!(app.editor.read(cx).projection().unwrap().display, "New Heading");
+        }));
+    }
+
+    #[gpui::test]
+    fn toolbar_is_operable_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| Notepad::new(store, Settings::default(), window, cx));
+        cx.update(|window, cx| {
+            cx.bind_keys(key_bindings());
+            app.update(cx, |app, cx| app.on_open(window, cx));
+        });
+        cx.simulate_keystrokes("f6 right enter");
+        cx.update(|window, cx| app.update(cx, |app, cx| {
+            assert_eq!(app.editor.read(cx).mode(), Some(Mode::Source));
+            assert!(app.editor.focus_handle(cx).is_focused(window));
+        }));
+    }
+
+    #[gpui::test]
+    fn toolbar_edit_exports_and_reimports_as_markdown(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let id = store.create(Timestamp::now());
+        store.set_text(&id, "# Title\r\n\r\nChange me\r\n", Timestamp::now());
+        store.save_job(&id).run().unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| Notepad::new(store, Settings::default(), window, cx));
+        cx.update(|window, cx| {
+            cx.bind_keys(key_bindings());
+            app.update(cx, |app, cx| {
+                app.on_open(window, cx);
+                app.editor.update(cx, |e, cx| e.select_range(11..17, cx));
+            });
+        });
+        cx.simulate_keystrokes("f6 right right enter");
+        let expected = "# Title\r\n\r\n**Change** me\r\n";
+        let export = dir.path().join("Title.md");
+        cx.dispatch_action(ExportNote);
+        cx.simulate_new_path_selection(|_| Some(export.clone()));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&export).unwrap(), expected);
+        cx.dispatch_action(ImportNote);
+        cx.simulate_path_prompt_response(|_| Some(vec![export]));
+        cx.run_until_parked();
+        cx.update(|_, cx| app.update(cx, |app, cx| {
+            assert_ne!(app.current, id);
+            assert_eq!(app.store.get(&app.current).unwrap().format, NoteFormat::Markdown);
+            assert_eq!(app.editor.read(cx).text(), expected);
+            assert_eq!(app.editor.read(cx).projection().unwrap().display, "Title\n\nChange me\n");
+        }));
     }
 }
