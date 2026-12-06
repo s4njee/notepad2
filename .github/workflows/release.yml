@@ -1,0 +1,141 @@
+name: Build release binaries
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: binaries-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: '1.98.0'
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: '5'
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            extension: tar.gz
+          - platform: windows-x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            extension: zip
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            extension: zip
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            extension: zip
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      ARCHIVE: notepad2-${{ matrix.platform }}.${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config libfontconfig1-dev libfreetype-dev \
+            libssl-dev libwayland-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Build optimized binary
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup target add --toolchain "$RUST_VERSION" "$BUILD_TARGET"
+          cargo "+$RUST_VERSION" build --locked --release --bin notepad2 --target "$BUILD_TARGET"
+
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist/package
+          install -m755 "target/$BUILD_TARGET/release/notepad2" dist/package/notepad2
+          cp assets/fonts/OFL.txt dist/package/Inter-OFL.txt
+          tar -C dist/package -czf "dist/$ARCHIVE" notepad2 Inter-OFL.txt
+          tar -tzf "dist/$ARCHIVE"
+
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/package | Out-Null
+          Copy-Item "target/$env:BUILD_TARGET/release/notepad2.exe" dist/package/notepad2.exe
+          Copy-Item assets/fonts/OFL.txt dist/package/Inter-OFL.txt
+          Compress-Archive -Path dist/package/* -DestinationPath "dist/$env:ARCHIVE"
+
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml)"
+          test -n "$version"
+          app=dist/Notepad2.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m755 "target/$BUILD_TARGET/release/notepad2" "$app/Contents/MacOS/notepad2"
+          cp assets/fonts/OFL.txt "$app/Contents/Resources/Inter-OFL.txt"
+          sed "s/@VERSION@/$version/g" data/macos/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          ditto -c -k --keepParent "$app" "dist/$ARCHIVE"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/${{ env.ARCHIVE }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify and publish assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          assets=(notepad2-linux-x86_64.tar.gz notepad2-windows-x86_64.zip notepad2-macos-arm64.zip notepad2-macos-x86_64.zip)
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" SHA256SUMS \
+              --verify-tag --title "Notepad2 $RELEASE_TAG" --generate-notes
+          fi
